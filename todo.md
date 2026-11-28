@@ -117,11 +117,16 @@ status: current
     7 件の実 HTTP テストを追加。テスト +11 件。
   - 2026-11-21 対応済み: openai.rs の per-chunk from_utf8_lossy を廃止し、
     生バイトを改行まで保持してからデコード（UTF-8 境界安全）。
-  - 未対応: RFC8707 resource の永続化、`try_unfold` を通す実 HTTP モックハーネス。
-    SSE transport は RemoteMcpConfig に選択肢が無く server connect から未到達
-    （add_sse 側の注入自体は実装済み）。
-  - 残存（R4 記録）: ループバック bind 失敗時の graceful skip は false green、
-    2 チャンク到達の明示的検証なし、イベント検証が完全一致でない。
+  - 2026-11-28 対応済み: RFC8707 resource を AuthEntry へ後方互換永続化し、
+    再起動相当の再読み込み後も authorize_url / token request の双方へ付与。
+    永続化失敗時はメモリへ未永続化値を入れない順序に修正（R4 採用）。
+  - 2026-11-28 対応済み: azure にループバック実 HTTP ハーネスを追加し、
+    bytes_stream → try_unfold → Event の実経路で分段行・UTF-8 境界・終端 flush
+    を検証。NO_PROXY ガードをテスト内へ追加。
+  - 未対応: SSE transport は RemoteMcpConfig に選択肢が無く server connect から
+    未到達（add_sse 側の注入自体は実装済み）。
+  - 残存（R4 記録）: 50ms sleep によるチャンク分離は決定的でなく false green
+    の可能性residual。bind 失敗時は明示失敗済み。イベント検証は完全一致でない。
     実行時は `NO_PROXY=127.0.0.1,localhost` 付与が必須（テスト doc に明記済み）。
   - 補足: provider/convert.rs は lib.rs から未配線のスタブで、テストを追加しても
     本クレートでは実行されない（2026-11-18 発見、追加は差し戻し済み）
@@ -189,8 +194,13 @@ status: current
   - 2026-11-19 一部対応: load_config の 11 呼び出しを cwd キーの `OnceLock` キャッシュ
     経由へ集約（同一 cwd の再パースを排除、`--dir`/PROJECT/ACP の cwd 切替は维持、
     エラー伝播と .ok() の握り潰しは不変）。
-  - 残存: prompt/stream ハンドラの開始・完了・切断ログ、/log の extra 平坦化
-    （いずれもユーザー可視の実害なし）。rolling 未使用はファイルログを本運用する
+  - 2026-11-28 対応済み: /log の extra を構造化フィールドへ変更（秘密マスクと
+    制御文字除去・4096 文字制限を維持）、prompt/stream に session_id と
+    request_id のみの開始・完了・切断ログを追加。
+  - 残存: prompt 実行の早期 return 経路で完了ログが出ない箇所、新規 request_id
+    が HTTP x-request-id と別系列である点（session_id で結合可能）。
+    extra の表現が文字列から Debug 構造へ変わったため、既存ログ利用者の
+    パーサー更新が必要なら別途対応。rolling 未使用はファイルログを本運用する
     段階で検討。二重初期化は .init() が panic するため呼び出しは 1 箇所に限定。
     設定ファイルのプロセス中変更・env 変更は cwd スナップショット化で反映されない
     （意図した意味論変化。--config / 設定書き込み経路は現状存在しない）。
@@ -226,6 +236,8 @@ status: current
     6915-6916 へ更新し、MAPPING.md に 404/501 の区別を追記済み。
     実 handler 実装は upstream checkout 取得後の別タスク。
     text/image/decisions を実装し、一覧・有効/無効 (`routes.rs:4411-4421`) も実処理へ
+    2026-11-28 対応済み: api_alias_tests に 501 と未登録サブパス 404 の
+    実ルータ回帰テストを追加（experimental 固有文言も固定）。
 
 ### 優先度: 高（swarm review+discovery 2026-11-20）
 
@@ -974,8 +986,38 @@ status: current
   - 既存ルート維持 + /api nest、501/404 の区別、上流 126 パス external_required、
     ローカル 109 件は非同一指標。MAPPING の stale 行番号・型表記を修正。
   - 検証: markdownlint 0 issues / OKF validator all passed。
+- [x] **[M-11 / OAuth resource 永続化]** RFC8707 resource を再起動後も保持
+  （2026-11-28、swarm-coding R1-R6）
+  - AuthEntry に後方互換の resource を追加し、永続化成功後にメモリ反映、
+    復元は書き込みロック内で再確認（R4 の競合指摘を R5 で修正）。
+  - 検証: `cargo test -p opencode-mcp oauth::tests`（25 passed, exit 0）
+- [x] **[M-11 / azure 実 HTTP ハーネス]** try_unfold 実経路をループバックで検証
+  （2026-11-28、swarm-coding R1-R6）
+  - 分段行・マルチバイト境界・終端 flush の3ケース。NO_PROXY ガードと
+    ヘッダ完全読み取りを追加（R4 指摘を R5 で修正）。
+  - 検証: `cargo test -p opencode-provider azure_stream`（3 passed, exit 0）
+- [x] **[L-04 / observability]** /log extra 構造化と相関ログを追加
+  （2026-11-28、swarm-coding R1-R6）
+  - 秘密マスク・制御文字除去・4096 上限を維持しつつ extra を構造化。
+    prompt/stream に session_id / request_id のみの開始・完了・切断ログ。
+  - 検証: `cargo test -p opencode-server log_observability_tests`（4 passed, exit 0）
+- [x] **[P-02 / 境界テスト]** 501 と未登録サブパス 404 を実ルータで固定
+  （2026-11-28、swarm-coding R1-R6）
+  - 検証: `cargo test -p opencode-server api_alias_tests`（10 passed, exit 0）
+- [x] **[依存整理]** opencode-watcher の serde_json を dev-dependencies へ移動
+  （2026-11-28、親が直接）
+  - テストモジュールのみの使用で、通常ビルドの unused warning を解消。
+    Cargo.lock 不変。
 
 ## メモ
+
+- 2026-11-28 swarm-coding イテレーション2: R2 3件 → R4 2件 → R5 親が Runtime Proof
+  で採用指摘を修正 → R6 検証。採用: resource 永続化順序、restore のロック内再確認、
+  書式制御文字キーのマスク回避、秘密キー配下 object/array の再帰マスク、extra の
+  全ノード計上と最終丸め、501 の experimental 固有文言、NO_PROXY ガード、
+  ヘッダ完全読み取り。却下/残存: 50ms sleep のチャンク分割は決定的でない、
+  request_id の系列差、早期 return の完了ログ欠落、MCP auth store の env 競合
+  フレーク（単体・全体・直列いずれも再現せず）。
 
 - 2026-11-28 swarm-coding イテレーション1: R1 6観点 → R2 2件 + R3 1件 →
   R4 3件 → R5 親が採用指摘を修正 → R6 検証。R4 の参照行ずれ（501/404、
