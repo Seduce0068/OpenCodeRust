@@ -1,10 +1,14 @@
 ---
 type: Reference
-description: `opencoderust` CLI の入口、コマンド、実行モードを説明する。
+title: opencode-cli
+description: "`opencoderust` CLI の入口、コマンド、実行モードを説明する。"
 tags: [cli, commands, crate]
+generated:
+  by: agent
+  at: "2026-11-28T23:16:04+09:00"
 ---
 
-# opencode-cli
+## opencode-cli
 
 `opencode-cli` provides the workspace’s unified executable entrypoint
 (binary name: `opencoderust`).
@@ -16,9 +20,12 @@ tags: [cli, commands, crate]
 - Run single tasks (`run`)
 - Invoke session, model, MCP, debug, and other subcommands
 
+This file is the single source of truth for the `tui` and `run` option
+lists; `USER_GUIDE.md` links here instead of duplicating them.
+
 ## Top-level subcommands
 
-As of `opencoderust --help` (2026-10-16):
+As of `opencoderust --help` (2026-11-28):
 
 - `tui`
 - `attach`
@@ -46,23 +53,42 @@ As of `opencoderust --help` (2026-10-16):
 
 ## Common options
 
+Flags follow `crates/opencode-cli/src/main.rs`: `Commands::Tui` at
+lines 1222-1249 and `Commands::Run` at lines 1262-1303.
+
 ### `opencoderust tui`
 
+- `[PROJECT]` – optional project path
 - `-m, --model <MODEL>`
 - `-c, --continue`
 - `-s, --session <SESSION>`
 - `--fork`
-- `--agent <AGENT>` (default: `build`)
-- `--port <PORT>`, `--hostname <HOSTNAME>`
+- `--prompt <PROMPT>`
+- `--agent <AGENT>` (effective default: `build`)
+- `--port <PORT>`
+- `--hostname <HOSTNAME>`
+- `--mdns [<MDNS>]` (possible values: `true`, `false`)
+- `--mdns-domain <MDNS_DOMAIN>`
+- `--cors <CORS>` (repeatable)
 
 ### `opencoderust run`
 
-- `MESSAGE...`
+- `MESSAGE...` – task text (trailing var arg)
 - `--command <COMMAND>`
-- `-f, --file <FILE>`
-- `--format <default|json>`
+- `-c, --continue` – requires `--attach`
+- `-s, --session <SESSION>` – requires `--attach`
+- `--fork` – requires `--attach`
+- `--share` – requires `--attach`
+- `-m, --model <MODEL>`
+- `--agent <AGENT>` (effective default: `build`)
+- `-f, --file <FILE>` (repeatable)
+- `--format <FORMAT>` (default: `default`; values: `default`, `json`)
+- `--title <TITLE>`
+- `--attach <ATTACH>` – attach to a running server (URL)
+- `--dir <DIR>`
+- `--port <PORT>` (`run` has no `--hostname`)
+- `--variant <VARIANT>`
 - `--thinking`
-- `--agent <AGENT>` / `--model <MODEL>`
 
 ## Source entrypoint
 

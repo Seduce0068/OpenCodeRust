@@ -1,13 +1,17 @@
 ---
 type: Playbook
+title: USER GUIDE - OpenCodeRust
 description: OpenCodeRust の利用者向けセットアップと操作ガイド。
 tags: [user-guide, setup, usage]
+generated:
+  by: agent
+  at: "2026-11-28T23:53:33+09:00"
 verified:
-  by: opencode
-  at: "2026-11-17T00:52:50+09:00"
+  by: agent
+  at: "2026-11-28T23:53:33+09:00"
 ---
 
-# USER GUIDE - OpenCodeRust
+## USER GUIDE - OpenCodeRust
 
 This guide is for day-to-day users. It covers startup, common commands,
 configuration, and troubleshooting.
@@ -78,8 +82,14 @@ There is no `--version` flag.
 ```bash
 ./target/debug/opencoderust models
 ./target/debug/opencoderust config
+./target/debug/opencoderust config --check
 ./target/debug/opencoderust debug config
 ```
+
+`config --check` prints `Configuration is valid` for a valid config and
+exits non-zero on errors. Most other config problems only log a warning and
+startup continues; see README.md ("Invalid or problematic configuration")
+for the warning categories.
 
 Model availability depends on API key environment variables. Use
 `auth list` to see which provider variables are set.
@@ -127,35 +137,18 @@ If the local server is not at the default address:
 
 ## 3. TUI and run options
 
-Show full options:
+Show the live flags for this build:
 
 ```bash
 ./target/debug/opencoderust tui --help
 ./target/debug/opencoderust run --help
 ```
 
-### 3.1 TUI options
-
-- `-m, --model <MODEL>` – Set model
-- `-c, --continue` – Continue latest session
-- `-s, --session <SESSION>` – Continue specific session
-- `--fork` – Fork session
-- `--agent <AGENT>` – Set agent (default: `build`)
-- `--port <PORT>` / `--hostname <HOSTNAME>` – Server address
-
-### 3.2 Run options
-
-- `-m, --model <MODEL>` – Set model
-- `--agent <AGENT>` – Set agent (default: `build`)
-- `--attach <URL>` – Attach to a running server
-- `--port <PORT>` – Server port (`run` has no `--hostname`)
-- `-c, --continue` – Continue latest session; requires `--attach <URL>`
-- `-s, --session <SESSION>` – Continue specific session; requires
-  `--attach <URL>`
-- `--fork` – Fork session; requires `--attach <URL>`
-- `--format default|json`
-- `-f, --file <FILE>`
-- `--thinking`
+The option lists are maintained in one place:
+[docs/opencode-cli.md](docs/opencode-cli.md)
+("Command scope" and "Common options"). That file is the single source of
+truth for `tui` and `run` flags; this guide links to it instead of
+duplicating the list.
 
 ## 4. Config file locations
 
@@ -287,8 +280,13 @@ Use `./target/debug/opencoderust models` to see the full list for your setup.
 
 ### 7.3 Config issues
 
-1. `./target/debug/opencoderust debug paths` – see config search paths
-2. `./target/debug/opencoderust debug config` – see final merged config
+1. `./target/debug/opencoderust config --check` – validate the config
+   (`Configuration is valid` on success; non-zero exit on errors)
+2. `./target/debug/opencoderust debug paths` – see config search paths
+3. `./target/debug/opencoderust debug config` – see final merged config
+
+Most config problems are warnings only and startup continues; consult
+README.md ("Invalid or problematic configuration") for how to read them.
 
 ### 7.4 MCP connection problems
 
