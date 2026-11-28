@@ -32,6 +32,7 @@ This documentation set describes the current **OpenCodeRust** codebase
 - [ADR-0006: CodeMode の非同期実行保留と段階的移植方針](adr/adr-0006-codemode-async-deferred.md)
 - [ADR-0007: 公開APIドキュメント (missing_docs) の一括対応保留](adr/adr-0007-missing-docs-deferred.md)
 - [ADR-0008: テストカバレッジの現状と段階的改善方針](adr/adr-0008-coverage-baseline.md)
+  – クレート別表は当時のスナップショット、現在値は 49.19%
 - [ADR-0009: API 互換性の方針](adr/adr-0009-api-compatibility.md)
 - [ADR-0010: プラグイン信頼モデル](adr/adr-0010-plugin-trust-model.md)
 
