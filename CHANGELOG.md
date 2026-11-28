@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mcp`: auth store テストの process-global env 競合を共有ロックで直列化し、
+  並列実行時のフレークを解消（2026-11-28、swarm-coding R1-R6）
+- `cli`: `default_agent` の CLI 引列パース経由回帰テストを追加
+  （2026-11-28、swarm-coding R1-R6）
+- `docs`: ADR-0010（プラグイン信頼モデル）と索引を追加、AGENTS.md の検証
+  コマンドを README / CI と完全一致させる（2026-11-28）
 - `mcp`: RFC 8707 の resource indicator を永続化し、再起動後の認可・トークン
   要求の双方で保持（2026-11-28、swarm-coding R1-R6）
 - `provider`: azure ストリーミングにループバック実 HTTP ハーネスを追加し、
