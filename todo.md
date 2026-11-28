@@ -70,21 +70,24 @@ status: current
     結果語でのみ解除。値途中の結果語や `def=123` 形式の値内部代入は境界と
     誤認しない（R4-iter7 の3指摘を R5 で修正）。
   - 検証: `cargo test -p opencode-server error::tests`（25 passed, exit 0）
-- [ ] **find_text/find_files の再帰が symlink 循環で無限再帰する**
-  — `routes.rs:5806-5815, 5907-5915` / R3-IV / confirmed
-  - `is_within_root` は canonicalize 後の starts_with のみで visited/深度上限が
-    無い。`file_type()` で symlink をスキップするか循環検出を入れる。
-- [ ] **`/file/read` と `/find/text` がファイル全体を無制限に読み込む**
-  — `routes.rs:5677-5678, 5786` / R3-IV / confirmed
-  - サイズ上限が無く巨大/スパースファイルでメモリ枯渇しうる。metadata.len()
-    で上限を設け、find_text はストリーム＋行長制限へ変更する。
+- [x] **find_text/find_files の再帰が symlink 循環で無限再帰する**
+  — `routes.rs:5830-6046` / R3-IV / confirmed
+  - 2026-11-28 対応済み: canonicalize 済み visited HashSet と MAX_SCAN_DEPTH=128
+    を導入し、`file_type()` で symlink ディレクトリの再帰をスキップ。
+  - 検証: `cargo test -p opencode-server search_safety_tests`（5 passed, exit 0）
+- [x] **`/file/read` と `/find/text` がファイル全体を無制限に読み込む**
+  — `routes.rs:5603-5656` / R3-IV / confirmed
+  - 2026-11-28 対応済み: `read_bounded_text` が metadata.len() と
+    `Read::take(MAX+1)` の二重ガードで 8 MiB を遵守。超過は固定 BadRequest。
+  - 検証: `oversize_file_returns_fixed_bad_request_for_read_and_find`（exit 0）
 - [ ] **MCP 削除/接続の生エラーが tracing と API ログへ流出**
   — `mcp_oauth.rs:443, 483, 537, 544` / R4-OB / confirmed
   - 同ファイル 358-363 の固定文言方針と不一致。URL/パス/認証情報をマスクする。
-- [ ] **git diff 失敗が空の差分として握り潰される**
-  — `snapshot.rs:168-198, 227-257` / `summary.rs:166-184` / R2-ER / confirmed
-  - `if let Ok(output)` が Err を零変更として扱い warn も出ない。失敗を伝播
-    または区別可能な戻り値にし、両経路のテストを追加する。
+- [x] **git diff 失敗が空の差分として握り潰される**
+  — `snapshot.rs:148-246` / `summary.rs:167-184` / R2-ER / confirmed
+  - 2026-11-28 対応済み: git 失敗を固定文言 `snapshot diff failed` の Err へ
+    伝播し、summary 側は `snapshot_diff_failed` の固定 warn。空差分は warn なし。
+  - 検証: snapshot 13件・compute_diff 2件（exit 0）
 - [ ] **batch 実行の `do_update_part` 失敗が完全に無視される**
   — `batch.rs:149-165, 177-197` / R2-ER / likely
   - `let _ =` で状態更新を捨てる。UI が running のまま残り原因も追えない。
@@ -97,10 +100,12 @@ status: current
   — `opencode.jsonc:16, 23` / `bootstrap.rs:2309, 2720` / R1-CF / confirmed
   - concrete provider 一覧に ollama が無く debug ログのみ。openai-compatible
     として登録するか未対応 provider を warn で可視化する。
-- [ ] **ADR-0008 のカバレッジ表が古いスナップショットのまま**
-  — `adr-0008:110-143` / `security-audit.md:140-153` / R5-DC / confirmed
-  - 削除済み `opencode-pty` の行、合計 46.68% と本文 49.19% の乖離、
-    テスト件数 591/899/900/3495 の混在、lift 比較の根拠を整理する。
+- [x] **ADR-0008 のカバレッジ表が古いスナップショットのまま**
+  — `adr-0008:108-176` / `docs/README.md:34-35` / R5-DC / confirmed
+  - 2026-11-28 対応済み: 表を当時スナップショットと明記し計測日/コマンドを
+    付与。pty 行を履歴注記へ分離、現在 21 クレート、現行値 49.19%・前回
+    49.20% に統一。テスト件数は履歴と現行（3495）を日付付きで分離。
+  - 検証: markdownlint 0 issues / OKF validator all passed。
 - [ ] **共有 CI ワークフローが可変タグ @v1 で参照されている**
   — `ci.yml:30` / `README.md:351` / R1-CF + R4-CI / likely
   - フルコミット SHA 固定＋Renovate 更新運用へ切り替えるか、タグ追従を
@@ -1165,6 +1170,12 @@ status: current
 
 ## メモ
 
+- 2026-11-28 swarm-coding イテレーション8: R2 3件 → R4 1件 → R5 親が
+  Runtime Proof で clippy の too_many_arguments を理由付き allow で解消し、
+  symlink ファイルの検索扱いと ADR-0008 の合計値も修正 → R6 検証。
+  採用: 検索の symlink/サイズガード、git diff 失敗伝播、ADR-0008 文書整理。
+  残存: 8 MiB 超ファイル1件で find_text 全体が 400 になる可用性トレードオフ、
+  MAX_SCAN_DEPTH=128 の深いツリー除外（いずれも仕様明記済み）。
 - 2026-11-28 swarm-coding イテレーション7: R2 2件 → R4 1件 → R5 親が
   Runtime Proof で上位3指摘を修正 → R6 検証。採用: /log message の redact、
   起動時キュー破損の tolerant 化、redaction の語数上限撤廃と既知フィールド

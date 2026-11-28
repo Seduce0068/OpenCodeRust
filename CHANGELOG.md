@@ -57,6 +57,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `server`: `/find/*` の symlink 循環を visited/深度ガードで防止し、
+  `/file/content` と `/find/text` に 8 MiB 上限を追加（2026-11-28）
+- `session`: `Snapshot::diff` 失敗を固定文言 Err として伝播し、要約側の warn
+  を固定イベント化（2026-11-28、swarm-coding R1-R6）
+- `docs`: ADR-0008 のカバレッジ表を履歴スナップショットとして整理し、
+  現在値・クレート数・テスト件数を統一（2026-11-28）
 - `server`: `/log` の `message` にも秘密情報をマスクし、起動時のキュー再読込を
   破損行に対して耐性化（2026-11-28、swarm-coding R1-R6）
 - `server`: エラー詳細の redaction を複数語値へ拡張（語数上限を撤廃し、
