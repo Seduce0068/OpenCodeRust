@@ -12,7 +12,7 @@ use axum::{
 };
 use futures::stream::Stream;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5600,6 +5600,61 @@ fn is_within_root(path: &FsPath, root: &FsPath) -> bool {
     canonicalize_within_root(path, root).is_ok()
 }
 
+/// `/file/content` と `/find/text` が読み取るファイルの上限バイト数（8 MiB）。
+/// `opencode-provider::models::MAX_REMOTE_JSON_BYTES` と同じ方針で、
+/// 巨大／スパースファイルによるメモリ枯渇を防ぐ。
+const MAX_TEXT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 上限超過時に返す固定メッセージ（パスやサイズは載せない）。
+const FILE_TOO_LARGE_MESSAGE: &str = "File too large";
+
+/// ディレクトリ走査の最大深度。symlink 循環や深すぎるツリーによる
+/// スタック溢れの保険であり、通常のプロジェクトツリーには十分大きな値。
+const MAX_SCAN_DEPTH: usize = 128;
+
+/// canonical パス集合へディレクトリを記録し、再訪なら false を返す。
+/// 祖先を指す symlink も canonical パスが一致するため循環を検出できる。
+fn enter_scan_dir(path: &FsPath, visited: &mut HashSet<PathBuf>) -> bool {
+    match path.canonicalize() {
+        Ok(canonical) => visited.insert(canonical),
+        // 宛先が解決できないリンク等は走査しない。
+        Err(_) => false,
+    }
+}
+
+/// 上限を超えないファイルだけをテキストとして読み取る。
+///
+/// `metadata.len()` の事前チェックに加えて `Read::take` でも実読み取り量を
+/// 制限するため、チェック後にファイルが伸長した場合もメモリを食い潰さない。
+/// `Ok(None)` は上限超過、`Err` は読み取り失敗（従来どおりスキップ対象）。
+fn read_bounded_text(path: &FsPath) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+
+    if std::fs::metadata(path)?.len() > MAX_TEXT_FILE_BYTES {
+        return Ok(None);
+    }
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TEXT_FILE_BYTES {
+        return Ok(None);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// `/file/content` の読み取り結果を既存の BadRequest envelope へ変換する。
+/// 上限超過は固定メッセージ、それ以外の失敗は従来の文言を維持する。
+fn text_file_content(path: &FsPath) -> Result<String> {
+    match read_bounded_text(path) {
+        Ok(Some(content)) => Ok(content),
+        Ok(None) => Err(ApiError::BadRequest(FILE_TOO_LARGE_MESSAGE.to_owned())),
+        Err(e) => Err(ApiError::BadRequest(format!("Failed to read file: {}", e))),
+    }
+}
+
 async fn list_files(
     QueryParams(query): QueryParams<ListFilesQuery>,
 ) -> Result<Json<Vec<FileInfo>>> {
@@ -5677,12 +5732,14 @@ async fn read_file(
     let path = resolve_input_path(&query.path, &root)?;
 
     if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
-        match tokio::fs::read_to_string(&path).await {
-            Ok(content) => Ok(Json(
-                serde_json::json!({ "content": content, "path": query.path }),
-            )),
-            Err(e) => Err(ApiError::BadRequest(format!("Failed to read file: {}", e))),
-        }
+        // 同期ファイル I/O は spawn_blocking に逃がす。上限超過は
+        // text_file_content が固定の BadRequest へ変換する（envelope 不変）。
+        let content = tokio::task::spawn_blocking(move || text_file_content(&path))
+            .await
+            .map_err(|e| ApiError::InternalError(format!("file read task failed: {}", e)))??;
+        Ok(Json(
+            serde_json::json!({ "content": content, "path": query.path }),
+        ))
     } else {
         Err(ApiError::BadRequest("Path is not a file".to_string()))
     }
@@ -5770,6 +5827,83 @@ pub struct SearchResult {
     pub match_text: String,
 }
 
+/// `find_text` の同期走査本体。
+/// spawn_blocking 内と回帰テストから共通で呼べるようモジュールスコープに置く
+/// （`collect_find_files` と同じ方針）。
+fn collect_search_results(
+    base_path: PathBuf,
+    root: PathBuf,
+    pattern: String,
+) -> Result<Vec<SearchResult>> {
+    fn search_in_file(path: &FsPath, pattern: &str, results: &mut Vec<SearchResult>) -> Result<()> {
+        match read_bounded_text(path) {
+            Ok(Some(content)) => {
+                for (line_num, line) in content.lines().enumerate() {
+                    if let Some(col) = line.find(pattern) {
+                        results.push(SearchResult {
+                            path: path.to_string_lossy().to_string(),
+                            line: line_num + 1,
+                            column: col + 1,
+                            match_text: line.to_string(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            // 上限超過は固定エラーとして返す（レスポンス envelope は不変）。
+            Ok(None) => Err(ApiError::BadRequest(FILE_TOO_LARGE_MESSAGE.to_owned())),
+            // 読めないファイル・不正 UTF-8 は従来どおりスキップする。
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn search_recursive(
+        path: &FsPath,
+        root: &FsPath,
+        pattern: &str,
+        results: &mut Vec<SearchResult>,
+        visited: &mut HashSet<PathBuf>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth >= MAX_SCAN_DEPTH || !enter_scan_dir(path, visited) {
+            return Ok(());
+        }
+        if path.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    // DirEntry::file_type() はリンクを辿らない。祖先を指す symlink
+                    // ディレクトリは再帰で無限ループするため除外するが、symlink
+                    // ファイルは find_files と揃えて検索対象に含める。
+                    // リンク先がルート外なら下の is_within_root が拒否する。
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    let path_buf = entry.path();
+                    if !is_within_root(&path_buf, root) {
+                        continue;
+                    }
+                    let is_symlink = kind.is_symlink();
+                    if is_symlink && path_buf.is_dir() {
+                        continue;
+                    }
+                    if !is_symlink && kind.is_dir() {
+                        search_recursive(&path_buf, root, pattern, results, visited, depth + 1)?;
+                    } else if (!is_symlink && kind.is_file()) || (is_symlink && path_buf.is_file())
+                    {
+                        search_in_file(&path_buf, pattern, results)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut results = Vec::new();
+    let mut visited = HashSet::new();
+    search_recursive(&base_path, &root, &pattern, &mut results, &mut visited, 0)?;
+    Ok(results)
+}
+
 async fn find_text(
     QueryParams(query): QueryParams<FindTextQuery>,
 ) -> Result<Json<Vec<SearchResult>>> {
@@ -5783,51 +5917,10 @@ async fn find_text(
     // 再帰走査とファイル読み取りは同期 I/O なので、所有値を move したクロージャを
     // spawn_blocking に逃がし、tokio ワーカーを占有しないようにする
     // （grep_tool.rs の採用前例に準拠）。ApiError / SearchResult は Send + 'static。
-    let results = tokio::task::spawn_blocking(move || {
-        fn search_in_file(path: &std::path::Path, pattern: &str, results: &mut Vec<SearchResult>) {
-            if let Ok(content) = std::fs::read_to_string(path) {
-                for (line_num, line) in content.lines().enumerate() {
-                    if let Some(col) = line.find(pattern) {
-                        results.push(SearchResult {
-                            path: path.to_string_lossy().to_string(),
-                            line: line_num + 1,
-                            column: col + 1,
-                            match_text: line.to_string(),
-                        });
-                    }
-                }
-            }
-        }
-
-        fn search_recursive(
-            path: &FsPath,
-            root: &FsPath,
-            pattern: &str,
-            results: &mut Vec<SearchResult>,
-        ) {
-            if path.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(path) {
-                    for entry in entries.flatten() {
-                        let path_buf = entry.path();
-                        if !is_within_root(&path_buf, root) {
-                            continue;
-                        }
-                        if path_buf.is_dir() {
-                            search_recursive(&path_buf, root, pattern, results);
-                        } else if path_buf.is_file() {
-                            search_in_file(&path_buf, pattern, results);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut results = Vec::new();
-        search_recursive(&base_path, &root, &pattern, &mut results);
-        results
-    })
-    .await
-    .map_err(|e| ApiError::InternalError(format!("find_text scan task failed: {}", e)))?;
+    let results =
+        tokio::task::spawn_blocking(move || collect_search_results(base_path, root, pattern))
+            .await
+            .map_err(|e| ApiError::InternalError(format!("find_text scan task failed: {}", e)))??;
 
     Ok(Json(results))
 }
@@ -5891,6 +5984,10 @@ fn collect_find_files(
     file_type: Option<FindFileTypeFilter>,
     limit: usize,
 ) -> Vec<String> {
+    // 走査コンテキスト（ルート・クエリ・結果・visited・深度）を引数で
+    // 明示的に渡す内部ヘルパ。外部的には非公開で、引数を構造体にまとめる
+    // と再帰呼び出しの可読性が下がるため例外を明示する。
+    #[allow(clippy::too_many_arguments)]
     fn find_recursive(
         path: &FsPath,
         root: &FsPath,
@@ -5898,8 +5995,13 @@ fn collect_find_files(
         file_type: Option<FindFileTypeFilter>,
         results: &mut Vec<String>,
         limit: usize,
+        visited: &mut HashSet<PathBuf>,
+        depth: usize,
     ) {
         if results.len() >= limit {
+            return;
+        }
+        if depth >= MAX_SCAN_DEPTH || !enter_scan_dir(path, visited) {
             return;
         }
         if path.is_dir() {
@@ -5914,8 +6016,23 @@ fn collect_find_files(
                     {
                         results.push(path_buf.to_string_lossy().to_string());
                     }
-                    if path_buf.is_dir() && results.len() < limit {
-                        find_recursive(&path_buf, root, query, file_type, results, limit);
+                    // リンク自身は従来どおり結果に残すが、再帰では辿らない。
+                    // 祖先を指す symlink でルートへ戻る無限再帰を防ぐ。
+                    let is_symlink = entry
+                        .file_type()
+                        .map(|kind| kind.is_symlink())
+                        .unwrap_or(false);
+                    if !is_symlink && path_buf.is_dir() && results.len() < limit {
+                        find_recursive(
+                            &path_buf,
+                            root,
+                            query,
+                            file_type,
+                            results,
+                            limit,
+                            visited,
+                            depth + 1,
+                        );
                     }
                 }
             }
@@ -5923,6 +6040,7 @@ fn collect_find_files(
     }
 
     let mut results = Vec::new();
+    let mut visited = HashSet::new();
     find_recursive(
         &base_path,
         &base_path,
@@ -5930,6 +6048,8 @@ fn collect_find_files(
         file_type,
         &mut results,
         limit,
+        &mut visited,
+        0,
     );
     results
 }
@@ -11456,6 +11576,174 @@ mod find_files_type_tests {
         assert!(names.iter().any(|n| n == "alpha_dir"));
         assert_eq!(names.len(), 2);
 
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod search_safety_tests {
+    use super::*;
+
+    fn temp_root(suffix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-search-safety-{}-{}",
+            std::process::id(),
+            suffix
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp root must be created");
+        dir
+    }
+
+    fn assert_fixed_too_large(error: &ApiError) {
+        match error {
+            ApiError::BadRequest(message) => assert_eq!(message, FILE_TOO_LARGE_MESSAGE),
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_files_symlink_cycle_to_ancestor_terminates() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("find-files-cycle");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("needle.txt"), "needle").unwrap();
+        // sub/back_to_root -> root は祖先を指すため、修正前は sub を何度も再訪する。
+        symlink(&root, sub.join("back_to_root")).expect("symlink precondition");
+
+        let results = collect_find_files(root.clone(), "needle".to_string(), None, 100);
+
+        // 修正前は limit=100 まで同じファイルを重複追加していた。
+        assert_eq!(
+            results,
+            vec![sub.join("needle.txt").to_string_lossy().to_string()],
+            "symlink cycle must not be traversed"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_text_skips_symlinked_directory_but_keeps_real_matches() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("find-text-symlink");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("needle.txt"), "alpha needle beta\n").unwrap();
+        symlink(&real, root.join("linked")).expect("symlink precondition");
+
+        let results = collect_search_results(root.clone(), root.clone(), "needle".to_string())
+            .expect("normal scan must succeed");
+
+        // 修正前は linked/needle.txt と real/needle.txt の2件が返っていた。
+        assert_eq!(results.len(), 1, "symlinked duplicate must not be scanned");
+        assert_eq!(
+            results[0].path,
+            real.join("needle.txt").to_string_lossy().to_string()
+        );
+        assert_eq!(results[0].line, 1);
+        assert_eq!(results[0].column, 7);
+        assert_eq!(results[0].match_text, "alpha needle beta");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_text_searches_symlinked_file_but_not_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("find-text-symlink-file");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("needle.txt"), "alpha needle beta\n").unwrap();
+        symlink(real.join("needle.txt"), root.join("linked.txt")).expect("symlink precondition");
+
+        let results = collect_search_results(root.clone(), root.clone(), "needle".to_string())
+            .expect("normal scan must succeed");
+        // symlink ファイルは find_files と揃えて検索対象、symlink ディレクトリは除外。
+        assert_eq!(results.len(), 2, "symlinked file must be searched once");
+        assert!(results.iter().any(|r| r.path.ends_with("needle.txt")));
+        assert!(results.iter().any(|r| r.path.ends_with("linked.txt")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bounded_text_read_and_search_keep_normal_file() {
+        let root = temp_root("normal-file");
+        let path = root.join("ok.txt");
+        std::fs::write(&path, "hello\nworld\n").unwrap();
+
+        assert_eq!(
+            read_bounded_text(&path)
+                .expect("metadata/read succeeds")
+                .as_deref(),
+            Some("hello\nworld\n")
+        );
+        assert_eq!(
+            text_file_content(&path).expect("normal file must be readable"),
+            "hello\nworld\n"
+        );
+        let results = collect_search_results(root.clone(), root.clone(), "world".to_string())
+            .expect("normal scan must succeed");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].match_text, "world");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn oversize_file_returns_fixed_bad_request_for_read_and_find() {
+        let root = temp_root("oversize-file");
+        let path = root.join("huge.txt");
+        let file = std::fs::File::create(&path).unwrap();
+        // スパースファイルで実データなしに上限+1バイトを作る（メモリを浪費しない）。
+        file.set_len(MAX_TEXT_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        assert!(
+            read_bounded_text(&path)
+                .expect("metadata succeeds")
+                .is_none(),
+            "oversize file must not be read"
+        );
+
+        let read_error = text_file_content(&path).expect_err("read must reject oversize file");
+        assert_fixed_too_large(&read_error);
+        let read_response = read_error.into_response();
+        assert_eq!(read_response.status(), StatusCode::BAD_REQUEST);
+
+        let find_error = collect_search_results(root.clone(), root.clone(), "x".to_string())
+            .expect_err("find must reject oversize file");
+        assert_fixed_too_large(&find_error);
+        let find_response = find_error.into_response();
+        assert_eq!(find_response.status(), StatusCode::BAD_REQUEST);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scan_depth_is_bounded() {
+        let root = temp_root("depth-cap");
+        let mut current = root.clone();
+        for _ in 0..(MAX_SCAN_DEPTH + 2) {
+            current = current.join("d");
+            std::fs::create_dir_all(&current).unwrap();
+        }
+        std::fs::write(current.join("deep.txt"), "needle").unwrap();
+
+        assert!(
+            collect_find_files(root.clone(), "deep".to_string(), None, 100).is_empty(),
+            "deep tree beyond MAX_SCAN_DEPTH must be skipped"
+        );
+        assert!(
+            collect_search_results(root.clone(), root.clone(), "needle".to_string())
+                .expect("scan succeeds")
+                .is_empty(),
+            "deep tree beyond MAX_SCAN_DEPTH must be skipped"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
