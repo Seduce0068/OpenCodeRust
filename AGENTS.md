@@ -58,9 +58,10 @@
 ### 検証コマンド (必須実行)
 
 ```bash
-cargo check --all-targets
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo check --workspace --all-features --all-targets --locked
+cargo test --workspace --all-features --all-targets --locked
+cargo clippy --workspace --all-features --all-targets --locked -- -D warnings -D clippy::undocumented_unsafe_blocks
+cargo build --workspace --release --locked
 ```
 
 LSP 診断クリア後も、上記 CLI 検証を **必ず実行** すること。
@@ -132,7 +133,7 @@ LSP 診断クリア後も、上記 CLI 検証を **必ず実行** すること�
 - **単体テスト**: 各クレートの `#[cfg(test)]` モジュールに配置
 - **統合テスト**: `tests/` ディレクトリに配置
 - **カバレッジ**: 重要パスは 80% 以上目標
-- **実行**: `cargo test --workspace --all-targets` で全実行
+- **実行**: `cargo test --workspace --all-features --all-targets --locked` で全実行
 
 ---
 
