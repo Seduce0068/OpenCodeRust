@@ -586,6 +586,27 @@ fn migrate_legacy_toml_config(config_dir: &Path, config: &mut Config) -> Option<
         return None;
     }
 
+    // `fs::copy` inherits the source file's permission bits. A legacy TOML
+    // created under a permissive umask (e.g. 0644) can contain secrets, so pin
+    // the backup to owner-only access before writing any JSON. A failure here
+    // is treated exactly like a copy failure: abort without writing JSON so the
+    // legacy TOML stays the single source of truth. As with the backup warning
+    // above, only the I/O error category is reported -- never a path or value.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600)) {
+            // The copy already inherited the source mode. Removing it best-effort
+            // avoids leaving a plaintext backup with loose permissions behind.
+            let _ = fs::remove_file(&backup_path);
+            tracing::warn!(
+                %error,
+                "failed to secure legacy TOML backup permissions; migration aborted before writing JSON"
+            );
+            return None;
+        }
+    }
+
     if let Err(error) = write_config_file(&json_path, serialized.as_bytes()) {
         tracing::warn!(%error, "failed to write migrated JSON config");
         return None;
@@ -4642,6 +4663,38 @@ theme = "dark"
         assert!(backup_path.exists(), "backup should exist for rollback");
         assert_eq!(fs::read_to_string(&backup_path).unwrap(), original);
         assert!(!config_dir.join("config").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_toml_migration_backup_is_0600_when_source_is_0644() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TestDir::new("opencode_legacy_toml_backup_perms");
+        let config_dir = temp.path.join("opencode");
+        fs::create_dir_all(&config_dir).unwrap();
+        let legacy_path = config_dir.join("config");
+        let original = "provider = \"anthropic\"\nmodel = \"claude\"\n";
+        fs::write(&legacy_path, original).unwrap();
+        // Simulate a legacy file created under a permissive umask. Without the
+        // explicit chmod, `fs::copy` would inherit these bits in the backup.
+        fs::set_permissions(&legacy_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut config = Config::default();
+        assert!(migrate_legacy_toml_config(&config_dir, &mut config).is_some());
+
+        let backup_path = config_dir.join("config.bak");
+        let mode = fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "backup must be owner-only even when the legacy source is 0644"
+        );
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "no group/other permission bits may remain on the backup"
+        );
+        assert_eq!(fs::read_to_string(&backup_path).unwrap(), original);
     }
 
     #[test]
