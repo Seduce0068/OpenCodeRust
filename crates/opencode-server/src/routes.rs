@@ -4593,12 +4593,15 @@ fn config_routes() -> Router<Arc<ServerState>> {
 ///
 /// Matching is case-insensitive and ignores `-`/`_` separators so `apiKey`,
 /// `api_key`, `API-KEY` and `Authorization` are all covered by one check.
-fn is_secret_key(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
+fn normalize_config_key(key: &str) -> String {
+    key.chars()
         .filter(|ch| *ch != '_' && *ch != '-')
         .flat_map(char::to_lowercase)
-        .collect();
+        .collect()
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let normalized = normalize_config_key(key);
     matches!(
         normalized.as_str(),
         "apikey"
@@ -4608,7 +4611,15 @@ fn is_secret_key(key: &str) -> bool {
             | "refreshtoken"
             | "idtoken"
             | "secret"
+            | "secretkey"
+            | "apisecret"
+            | "apisecretkey"
             | "clientsecret"
+            | "clientkey"
+            | "authtoken"
+            | "passphrase"
+            | "signingkey"
+            | "encryptionkey"
             | "password"
             | "passwd"
             | "credential"
@@ -4643,22 +4654,66 @@ fn mask_nested_secrets(value: &mut serde_json::Value) {
     }
 }
 
-/// Serialize a config for API responses with provider credentials masked at
-/// every nesting level (top level, `settings`, `options` and `headers`).
+/// Replace every non-empty string in a subtree with `***`.
+///
+/// Used for arbitrary-key credential maps whose entries may be nested objects
+/// or arrays (for example a header value represented as a JSON object). Only
+/// string values change, so the response shape stays intact.
+fn mask_all_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for child in map.values_mut() {
+                mask_all_strings(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                mask_all_strings(item);
+            }
+        }
+        serde_json::Value::String(s) if !s.is_empty() => *s = "***".to_string(),
+        _ => {}
+    }
+}
+
+/// Replace every non-empty string under an arbitrary-key credential map.
+///
+/// Some config maps are keyed by user-defined names (environment variables
+/// such as `GITHUB_TOKEN`, or headers such as `X-API-Key`) that the key-name
+/// matching in [`is_secret_key`] cannot cover. The map key itself is normalized
+/// the same way as [`is_secret_key`], so `ENV` / `Headers` are covered too.
+fn mask_arbitrary_key_maps(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(
+                    normalize_config_key(key).as_str(),
+                    "env" | "environment" | "headers"
+                ) {
+                    mask_all_strings(child);
+                } else {
+                    mask_arbitrary_key_maps(child);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                mask_arbitrary_key_maps(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Serialize a config for API responses with credentials masked at every
+/// nesting level (providers, top-level `env`, `mcp` servers, OAuth and headers).
 fn config_for_response(config: &AppConfig) -> serde_json::Value {
     let mut value = match serde_json::to_value(config) {
         Ok(v) => v,
         Err(_) => return serde_json::Value::Null,
     };
-    if let Some(obj) = value.as_object_mut() {
-        for key in ["provider", "providers"] {
-            if let Some(providers) = obj.get_mut(key).and_then(|p| p.as_object_mut()) {
-                for provider in providers.values_mut() {
-                    mask_nested_secrets(provider);
-                }
-            }
-        }
-    }
+    mask_nested_secrets(&mut value);
+    mask_arbitrary_key_maps(&mut value);
     value
 }
 
@@ -8476,6 +8531,155 @@ mod mapping_tests {
         };
         let empty_value = config_for_response(&empty_config);
         assert_eq!(empty_value["provider"]["openai"]["api_key"], "");
+    }
+
+    #[test]
+    fn config_for_response_masks_env_and_mcp_secrets_without_overmasking() {
+        use opencode_config::schema::{
+            McpConfig, McpOAuth, McpOAuthConfig, McpServer, McpServerConfig,
+        };
+
+        // すべてテスト専用のダミー値。実秘密情報は使わない。
+        let server = McpServer {
+            command: vec!["dummy-command".to_string()],
+            env: Some(HashMap::from([
+                ("GITHUB_TOKEN".to_string(), "dummy-env-token".to_string()),
+                ("PLAIN_ENV".to_string(), "dummy-env-value".to_string()),
+            ])),
+            environment: Some(HashMap::from([(
+                "ENV_TOKEN".to_string(),
+                "dummy-environment-value".to_string(),
+            )])),
+            headers: Some(HashMap::from([
+                (
+                    "Authorization".to_string(),
+                    "Bearer dummy-mcp-header-token".to_string(),
+                ),
+                ("X-API-Key".to_string(), "dummy-custom-header".to_string()),
+            ])),
+            oauth: Some(McpOAuthConfig::Config(McpOAuth {
+                client_id: Some("dummy-client-id".to_string()),
+                client_secret: Some("dummy-client-secret".to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let config = AppConfig {
+            env: Some(HashMap::from([(
+                "TOP_SECRET".to_string(),
+                "dummy-top-env-value".to_string(),
+            )])),
+            mcp: Some(McpConfig {
+                servers: Some(HashMap::from([(
+                    "dummy-server".to_string(),
+                    McpServerConfig::Full(Box::new(server)),
+                )])),
+                ..Default::default()
+            }),
+            provider: Some(HashMap::from([(
+                "dummy-provider".to_string(),
+                opencode_config::schema::ProviderConfig {
+                    api_key: Some("dummy-provider-key".to_string()),
+                    options: Some(HashMap::from([
+                        (
+                            "nested".to_string(),
+                            serde_json::json!({"token": "dummy-nested-token", "keep": "visible"}),
+                        ),
+                        (
+                            "authToken".to_string(),
+                            serde_json::json!("dummy-auth-token"),
+                        ),
+                        (
+                            "secretKey".to_string(),
+                            serde_json::json!("dummy-secret-key"),
+                        ),
+                        (
+                            "passphrase".to_string(),
+                            serde_json::json!("dummy-passphrase"),
+                        ),
+                        (
+                            "ENV".to_string(),
+                            serde_json::json!({"FOO": "dummy-uppercase-env"}),
+                        ),
+                        (
+                            "Headers".to_string(),
+                            serde_json::json!([{"X-Custom": {"value": "dummy-array-header"}}]),
+                        ),
+                    ])),
+                    headers: Some(HashMap::from([(
+                        "X-Custom".to_string(),
+                        serde_json::json!({"value": "dummy-nested-header-secret"}),
+                    )])),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+
+        let value = config_for_response(&config);
+        let server_value = &value["mcp"]["servers"]["dummy-server"];
+        assert_eq!(value["env"]["TOP_SECRET"], "***");
+        assert_eq!(server_value["env"]["GITHUB_TOKEN"], "***");
+        assert_eq!(server_value["env"]["PLAIN_ENV"], "***");
+        assert_eq!(server_value["environment"]["ENV_TOKEN"], "***");
+        assert_eq!(server_value["headers"]["Authorization"], "***");
+        assert_eq!(server_value["headers"]["X-API-Key"], "***");
+        assert_eq!(server_value["oauth"]["clientSecret"], "***");
+        assert_eq!(value["provider"]["dummy-provider"]["api_key"], "***");
+        assert_eq!(
+            value["provider"]["dummy-provider"]["options"]["nested"]["token"],
+            "***"
+        );
+        for alias in ["authToken", "secretKey", "passphrase"] {
+            assert_eq!(
+                value["provider"]["dummy-provider"]["options"][alias], "***",
+                "secret alias {alias} must be masked"
+            );
+        }
+        assert_eq!(
+            value["provider"]["dummy-provider"]["options"]["ENV"]["FOO"],
+            "***"
+        );
+        assert_eq!(
+            value["provider"]["dummy-provider"]["options"]["Headers"][0]["X-Custom"]["value"],
+            "***"
+        );
+        assert_eq!(
+            value["provider"]["dummy-provider"]["headers"]["X-Custom"]["value"],
+            "***"
+        );
+
+        // 非秘密フィールドは過剰マスクしない（既存仕様を維持）。
+        assert_eq!(server_value["oauth"]["clientId"], "dummy-client-id");
+        assert_eq!(server_value["command"][0], "dummy-command");
+        assert_eq!(
+            value["provider"]["dummy-provider"]["options"]["nested"]["keep"],
+            "visible"
+        );
+
+        let rendered = value.to_string();
+        for secret in [
+            "dummy-top-env-value",
+            "dummy-env-token",
+            "dummy-env-value",
+            "dummy-environment-value",
+            "Bearer dummy-mcp-header-token",
+            "dummy-custom-header",
+            "dummy-client-secret",
+            "dummy-provider-key",
+            "dummy-nested-token",
+            "dummy-auth-token",
+            "dummy-secret-key",
+            "dummy-passphrase",
+            "dummy-uppercase-env",
+            "dummy-array-header",
+            "dummy-nested-header-secret",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "a secret leaked into the response: {secret}"
+            );
+        }
     }
 }
 
