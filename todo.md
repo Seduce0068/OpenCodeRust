@@ -233,8 +233,9 @@ status: current
     upstream 契約の一次情報はローカルに無く（間接引用のみ）、full parity は
     5〜10 ファイル・300〜800 行超の speculative 見積り。
     再定義: 「実装」ではなく「サブパス 404 を契約として明記し 501 方針を維持」。
-    follow-up（2026-11-28 完了）: 実際の行番号は登録 6823-6827 / ハンドラ
-    6915-6916 へ更新し、MAPPING.md に 404/501 の区別を追記済み。
+    follow-up（2026-11-28 完了）: 実際の行番号は experimental_routes()
+    登録 `routes.rs:6900` / ハンドラ `6992-6993`（テスト `10970, 11001`）へ
+    更新し、MAPPING.md に 404/501 の区別を追記済み。
     実 handler 実装は upstream checkout 取得後の別タスク。
     text/image/decisions を実装し、一覧・有効/無効 (`routes.rs:4411-4421`) も実処理へ
     2026-11-28 対応済み: api_alias_tests に 501 と未登録サブパス 404 の
@@ -268,7 +269,9 @@ status: current
   - artifacts (G-05)、persistent-pty (G-06)、websearch/rpc/migration/form/media (G-08)、
     v2 core credential/integration/location (G-09)、native ACP (G-11)、JS SDK (G-12)。
     出典は `docs/investigation-final-report.md` と `.cache/investigation/round3-upstream.md`。
-    優先度判断は未実施。voice (G-07) は外部送信を伴うため採用には別途合意が必要
+    2026-11-28 対応: `docs/parity-gap-priorities.md` に G-01〜G-12 の暫定優先度
+    （(a) 確認済み / (b) 未確認 / (c) 次のアクション）を記録済み。確定値ではない。
+    voice (G-07) は外部送信を伴うため「合意待ち」として分離し、採用には別途合意が必要
 
 ### 優先度: 中（swarm review+discovery 2026-11-20）
 
@@ -1026,6 +1029,17 @@ status: current
 - [x] **[規約整合]** AGENTS.md の検証コマンドを README/CI 正本へ一致
   （2026-11-28、親が直接）
   - check → test → clippy → release build の4コマンド・順序・文字列を完全一致。
+- [x] **[parity ギャップ優先度]** G-01〜G-12 の暫定表を記録
+  （2026-11-28、swarm-coding R1-R6）
+  - `docs/parity-gap-priorities.md` に (a) 確認済み / (b) 未確認 / (c) 次の
+    アクションを分離。F-23b は調査レポート上の項目で todo タスクではない旨を明記。
+    voice (G-07) は合意待ち、npm/上流 checkout は external_required。
+  - 検証: markdownlint 0 issues / OKF validator all passed。
+- [x] **[CLI custom agent 回帰]** config 定義エージェントを default に設定
+  （2026-11-28、swarm-coding R1-R6）
+  - ヘルパへ config.agent を注入し、カスタム名が解決されることと未定義名が
+    build へフォールバックすることを固定（false green 対照）。
+  - 検証: `cargo test -p opencode-cli resolve_run_agent_name`（20 passed, exit 0）
 
 ## メモ
 
@@ -1039,8 +1053,13 @@ status: current
 - 2026-11-28 swarm-coding イテレーション3: R2 2件 → R4 1件 → R5 親がRuntime Proof
   で採用 → R6 検証。採用: AGENTS.md の検証コマンドを README/CI の4コマンドへ
   完全一致、CLI ヘルパを Run 経路へ限定し TUI は別テストで抽出のみ検証、
-  auth.rs / oauth.rs のテスト環境変数を共有ロックで直列化。残存: ヘルパの
-  レジストリはビルトインのみ（config 定義カスタムエージェントは別経路）。
+  auth.rs / oauth.rs のテスト環境変数を共有ロックで直列化。
+  ヘルパがビルトインのみだった残存はイテレーション4で解消。
+- 2026-11-28 swarm-coding イテレーション4: R2 2件 → R4 1件 → R5 親がRuntime Proof
+  で採用 → R6 検証。採用: OKF type を Table から Reference へ修正（validator の
+  許容値に合わせる）、F-23b が調査レポート上の項目であることを明記、
+  docs/README.md に Analysis 導線を追加。TUI clipboard の Broken pipe フレークは
+  今回変更と無関係な baseline として分離し、修正しない。
 
 - 2026-11-28 swarm-coding イテレーション1: R1 6観点 → R2 2件 + R3 1件 →
   R4 3件 → R5 親が採用指摘を修正 → R6 検証。R4 の参照行ずれ（501/404、
