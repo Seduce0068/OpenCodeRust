@@ -57,6 +57,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `tui`: clipboard テストの `/bin/true` / `/bin/false` による Broken pipe
+  競合を排除し、stdin を消費するコマンドへ変更（2026-11-28）
+- `server`: PATCH /config の永続化失敗を `persisted: false` で可視化し、
+  ログを固定エラー種別のみに制限（2026-11-28、swarm-coding R1-R6）
+- `server`: MCP クライアント削除/接続の生エラーを固定文言へ変更し、
+  tracing / `/mcp` ログへの URL・パス・認証情報の流出を防止（2026-11-28）
+- `tool`: batch の状態更新失敗を固定 warn として observability 化
+  （2026-11-28、swarm-coding R1-R6）
 - `server`: `/find/*` の symlink 循環を visited/深度ガードで防止し、
   `/file/content` と `/find/text` に 8 MiB 上限を追加（2026-11-28）
 - `session`: `Snapshot::diff` 失敗を固定文言 Err として伝播し、要約側の warn
