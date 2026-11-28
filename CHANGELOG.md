@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `server`: `/log` の `message` にも秘密情報をマスクし、起動時のキュー再読込を
+  破損行に対して耐性化（2026-11-28、swarm-coding R1-R6）
+- `server`: エラー詳細の redaction を複数語値へ拡張（語数上限を撤廃し、
+  既知ログフィールド境界／末尾の結果語でのみ解除、2026-11-28、swarm-coding R1-R6）
 - `cli`: ユーザー向け案内の旧 `opencode` コマンドを `opencoderust` へ統一し、
   単一情報源と回帰テストを追加（2026-11-28）
 - `provider`: Anthropic SSE ループバックモックの bind 失敗時 graceful skip を
