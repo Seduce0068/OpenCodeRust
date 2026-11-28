@@ -4811,6 +4811,72 @@ async fn rebuild_provider_registry_after_patch(state: &Arc<ServerState>) {
     invalidate_model_variant_lookup().await;
 }
 
+/// 永続化失敗のログへ渡すのは静的なエラー種別だけ。
+///
+/// パス・設定値・生エラー文字列（ `%error` / `?error` / `error.to_string()` ）は
+/// 一切 tracing へ渡さない。loader.rs は I/O 失敗を `ErrorKind` だけの固定文言へ
+/// 包むため、文字列は種別の照合にだけ使い、出力は静的ラベルに限定する。
+fn config_persist_error_kind(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+            return match io_error.kind() {
+                std::io::ErrorKind::NotFound => "io_not_found",
+                std::io::ErrorKind::PermissionDenied => "io_permission_denied",
+                std::io::ErrorKind::AlreadyExists => "io_already_exists",
+                _ => "io_other",
+            };
+        }
+    }
+    let message = error.to_string();
+    if message.contains("current content failed to parse") {
+        "config_parse_failed"
+    } else if message.contains("failed to read current config") {
+        "config_read_failed"
+    } else if message.contains("failed to persist config") {
+        "config_write_failed"
+    } else {
+        "config_persist_other"
+    }
+}
+
+/// PATCH の永続化を試して成否を返す。失敗してもインメモリ設定は更新済みなので
+/// リクエストは継続し、レスポンスの `persisted: false` で利用者に知らせる。
+fn persist_patched_config(cwd: &FsPath, patch: &AppConfig) -> bool {
+    match opencode_config::update_config(cwd, patch) {
+        Ok(()) => true,
+        Err(error) => {
+            let kind = config_persist_error_kind(&error);
+            tracing::warn!(error_kind = %kind, "failed to persist patched config");
+            false
+        }
+    }
+}
+
+/// PATCH レスポンスを組み立てる。
+///
+/// 採用方針 (PERSIST-OBS-01): 永続化失敗は 5xx にせず、成功レスポンスの
+/// 200 + `restart_required` 形状・フィールドを完全に維持したうえで、失敗時だけ
+/// `persisted: false` を追加する。実行中の設定は既に反映済みで、失敗は
+/// 「再起動後に変更が残るか」だけに影響するため、ステータスを変えずに
+/// クライアントが永続化の成否を観測できるようにする。
+fn patch_config_response(
+    updated: &AppConfig,
+    restart_required: Vec<String>,
+    persisted: bool,
+) -> serde_json::Value {
+    let mut response = config_for_response(updated);
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert(
+            "restart_required".to_string(),
+            serde_json::json!(restart_required),
+        );
+        if !persisted {
+            obj.insert("persisted".to_string(), serde_json::json!(false));
+        }
+    }
+    response
+}
+
 async fn patch_config(
     State(state): State<Arc<ServerState>>,
     JsonBody(patch): JsonBody<AppConfig>,
@@ -4825,25 +4891,17 @@ async fn patch_config(
     drop(config);
 
     // Persist the merged config to the project directory so changes survive
-    // a server restart. Failures are logged but do not abort the request.
+    // a server restart. PERSIST-OBS-01: 失敗は黙って捨てず、`persisted: false`
+    // をレスポンスへ載せてクライアントが検知できるようにする（下記ヘルパ参照）。
     let cwd = std::env::current_dir().unwrap_or_default();
-    if let Err(error) = opencode_config::update_config(&cwd, &patch) {
-        tracing::warn!(%error, "failed to persist patched config");
-    }
+    let persisted = persist_patched_config(&cwd, &patch);
 
     // 永続化後に再 bootstrap し、後続のモデル解決が更新済み config/auth を
     // 参照するようにする（再起動不要な項目は即時反映）。
     rebuild_provider_registry_after_patch(&state).await;
     let restart_required = restart_required_keys(&patch);
 
-    let mut response = config_for_response(&updated);
-    if let Some(obj) = response.as_object_mut() {
-        obj.insert(
-            "restart_required".to_string(),
-            serde_json::json!(restart_required),
-        );
-    }
-
+    let response = patch_config_response(&updated, restart_required, persisted);
     state.broadcast(
         &serde_json::json!({
             "type": "config.updated",
@@ -12423,7 +12481,9 @@ mod config_patch_runtime_tests {
         let rest = &source[start..];
         let end = rest.find("\n}\n").expect("patch_config closing brace");
         let body = &rest[..end];
-        let persist_at = body.find("update_config(").expect("persist call");
+        let persist_at = body
+            .find("persist_patched_config(")
+            .expect("persist call (wraps update_config)");
         let rebuild_at = body
             .find("rebuild_provider_registry_after_patch(")
             .expect("registry rebuild call");
@@ -12431,6 +12491,98 @@ mod config_patch_runtime_tests {
             persist_at < rebuild_at,
             "provider registry must be rebuilt after config persistence: {body}"
         );
+        assert!(
+            body.contains("let persisted = persist_patched_config("),
+            "persistence result must be captured for response observability: {body}"
+        );
+        let response_at = body
+            .find("patch_config_response(")
+            .expect("response construction call");
+        assert!(
+            response_at > persist_at,
+            "response must be built from the persistence result: {body}"
+        );
+    }
+
+    #[test]
+    fn patch_config_persistence_failure_is_observable_in_response() {
+        let missing_dir = std::env::temp_dir().join(format!(
+            "opencode-patch-persist-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        assert!(!missing_dir.exists(), "fixture directory must not exist");
+
+        let patch = AppConfig {
+            model: Some("dummy-model-for-persist-test".to_string()),
+            ..Default::default()
+        };
+        let persisted = persist_patched_config(&missing_dir, &patch);
+        assert!(!persisted, "writing into a missing directory must fail");
+
+        let body = patch_config_response(
+            &AppConfig::default(),
+            vec!["server.port".to_string()],
+            persisted,
+        );
+        assert_eq!(
+            body.get("persisted").and_then(|value| value.as_bool()),
+            Some(false),
+            "clients must detect that the patch will not survive a restart"
+        );
+        assert_eq!(
+            body.get("restart_required"),
+            Some(&serde_json::json!(vec!["server.port".to_string()])),
+            "existing fields must remain on the persistence-failure response"
+        );
+        assert!(
+            !body
+                .to_string()
+                .contains(&missing_dir.to_string_lossy().into_owned()),
+            "the fixture path must not leak into the response"
+        );
+    }
+
+    #[test]
+    fn patch_config_success_response_keeps_legacy_shape() {
+        let body = patch_config_response(&AppConfig::default(), vec![], true);
+        assert!(body.is_object());
+        assert!(
+            body.get("persisted").is_none(),
+            "success keeps the original 200 + restart_required shape unchanged"
+        );
+        assert_eq!(
+            body.get("restart_required"),
+            Some(&serde_json::json!(Vec::<String>::new()))
+        );
+    }
+
+    #[test]
+    fn patch_config_persistence_warn_never_logs_raw_error() {
+        let source = include_str!("routes.rs");
+        let start = source
+            .find("fn persist_patched_config(")
+            .expect("persist helper must exist");
+        let rest = &source[start..];
+        let end = rest.find("\n}\n").expect("persist helper closing brace");
+        let body = &rest[..end];
+        assert!(
+            body.contains("error_kind = %kind"),
+            "warn must carry only a static error kind: {body}"
+        );
+        for raw in ["%error", "?error", "error.to_string()", "%patch", "?patch"] {
+            assert!(
+                !body.contains(raw),
+                "warn must not expose raw error / config values: {raw}"
+            );
+        }
+
+        // ロガーへ渡すラベルは生エラー文言ではなく固定値に限定される。
+        let error = anyhow::anyhow!("failed to persist config (PermissionDenied)");
+        assert_eq!(config_persist_error_kind(&error), "config_write_failed");
     }
 
     #[test]
