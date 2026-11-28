@@ -324,14 +324,21 @@ mod resolve_run_agent_name_tests {
 #[cfg(test)]
 mod resolve_run_agent_name_cli_tests {
     use super::*;
+    use opencode_config::{AgentConfig, AgentConfigs};
 
     /// 実 CLI 引列をパースし、本番 local run (`Commands::Run`) の配線と同じ順で
     /// エージェント名を解決するヘルパ。引数はダミー値のみで、ファイルや環境変数は
     /// 読まない。TUI は `resolve_run_agent_name` を通らず `OPENCODE_TUI_AGENT` を
-    /// 設定するだけなので対象外。レジストリはビルトインのみを対象とする。
-    fn resolved_agent_from_args(args: &[&str], config_default_agent: Option<&str>) -> String {
+    /// 設定するだけなので対象外。`config_agent` を渡した場合は本番の
+    /// `AgentRegistry::from_config` と同じ経路でカスタム定義もレジストリへ反映する。
+    fn resolved_agent_from_args(
+        args: &[&str],
+        config_default_agent: Option<&str>,
+        config_agent: Option<AgentConfigs>,
+    ) -> String {
         let config = opencode_config::Config {
             default_agent: config_default_agent.map(str::to_string),
+            agent: config_agent,
             ..Default::default()
         };
         let cli = Cli::try_parse_from(args.iter().copied()).expect("test argv must parse");
@@ -348,11 +355,11 @@ mod resolve_run_agent_name_cli_tests {
     #[test]
     fn parsed_cli_without_agent_uses_config_default() {
         assert_eq!(
-            resolved_agent_from_args(&["opencoderust", "run", "hi"], Some("general")),
+            resolved_agent_from_args(&["opencoderust", "run", "hi"], Some("general"), None),
             "general"
         );
         assert_eq!(
-            resolved_agent_from_args(&["opencoderust", "run", "hi"], None),
+            resolved_agent_from_args(&["opencoderust", "run", "hi"], None, None),
             "build"
         );
     }
@@ -363,12 +370,17 @@ mod resolve_run_agent_name_cli_tests {
         assert_eq!(
             resolved_agent_from_args(
                 &["opencoderust", "run", "--agent", "plan", "hi"],
-                Some("general")
+                Some("general"),
+                None
             ),
             "plan"
         );
         assert_eq!(
-            resolved_agent_from_args(&["opencoderust", "run", "--agent", "plan", "hi"], None),
+            resolved_agent_from_args(
+                &["opencoderust", "run", "--agent", "plan", "hi"],
+                None,
+                None
+            ),
             "plan"
         );
     }
@@ -389,7 +401,11 @@ mod resolve_run_agent_name_cli_tests {
     #[test]
     fn parsed_explicit_agent_is_trimmed() {
         assert_eq!(
-            resolved_agent_from_args(&["opencoderust", "run", "--agent", "  plan  ", "hi"], None),
+            resolved_agent_from_args(
+                &["opencoderust", "run", "--agent", "  plan  ", "hi"],
+                None,
+                None
+            ),
             "plan"
         );
     }
@@ -400,19 +416,21 @@ mod resolve_run_agent_name_cli_tests {
         assert_eq!(
             resolved_agent_from_args(
                 &["opencoderust", "run", "--agent", "", "hi"],
-                Some("general")
+                Some("general"),
+                None
             ),
             "general"
         );
         assert_eq!(
             resolved_agent_from_args(
                 &["opencoderust", "run", "--agent", "   ", "hi"],
-                Some("general")
+                Some("general"),
+                None
             ),
             "general"
         );
         assert_eq!(
-            resolved_agent_from_args(&["opencoderust", "run", "--agent", "   ", "hi"], None),
+            resolved_agent_from_args(&["opencoderust", "run", "--agent", "   ", "hi"], None, None),
             "build"
         );
     }
@@ -423,6 +441,7 @@ mod resolve_run_agent_name_cli_tests {
         let resolved = resolved_agent_from_args(
             &["opencoderust", "run", "--agent", "does-not-exist", "hi"],
             Some("general"),
+            None,
         );
         assert_eq!(resolved, "does-not-exist");
         let err = resolve_agent(&AgentRegistry::new(), &resolved).expect_err("unknown must fail");
@@ -433,7 +452,7 @@ mod resolve_run_agent_name_cli_tests {
     #[test]
     fn parsed_config_default_agent_valid_with_whitespace_is_used() {
         assert_eq!(
-            resolved_agent_from_args(&["opencoderust", "run", "hi"], Some("  general  ")),
+            resolved_agent_from_args(&["opencoderust", "run", "hi"], Some("  general  "), None),
             "general"
         );
     }
@@ -443,7 +462,7 @@ mod resolve_run_agent_name_cli_tests {
     #[test]
     fn parsed_unknown_config_default_agent_falls_back_to_build() {
         assert_eq!(
-            resolved_agent_from_args(&["opencoderust", "run", "hi"], Some("does-not-exist")),
+            resolved_agent_from_args(&["opencoderust", "run", "hi"], Some("does-not-exist"), None),
             "build"
         );
     }
@@ -452,11 +471,46 @@ mod resolve_run_agent_name_cli_tests {
     #[test]
     fn parsed_blank_config_default_agent_is_treated_as_absent() {
         assert_eq!(
-            resolved_agent_from_args(&["opencoderust", "run", "hi"], Some("")),
+            resolved_agent_from_args(&["opencoderust", "run", "hi"], Some(""), None),
             "build"
         );
         assert_eq!(
-            resolved_agent_from_args(&["opencoderust", "run", "hi"], Some("   ")),
+            resolved_agent_from_args(&["opencoderust", "run", "hi"], Some("   "), None),
+            "build"
+        );
+    }
+
+    /// R4 回帰: config.agent に定義したカスタム名が、--agent 未指定時に
+    /// config.default_agent として解決されること。ヘルパが Config::default()
+    /// のままならレジストリに載らず "build" へ落ちるため失敗する。
+    #[test]
+    fn parsed_custom_agent_from_config_is_used_as_default() {
+        let config_agent = AgentConfigs {
+            entries: HashMap::from([("dummy-custom".to_string(), AgentConfig::default())]),
+        };
+        assert_eq!(
+            resolved_agent_from_args(
+                &["opencoderust", "run", "hi"],
+                Some("dummy-custom"),
+                Some(config_agent)
+            ),
+            "dummy-custom"
+        );
+    }
+
+    /// false green 対照: 同じ default_agent でも config.agent にその名が無ければ
+    /// レジストリに登録されず、従来どおり build へ graceful fallback すること。
+    #[test]
+    fn parsed_custom_default_without_config_definition_falls_back_to_build() {
+        let config_agent = AgentConfigs {
+            entries: HashMap::from([("other-custom".to_string(), AgentConfig::default())]),
+        };
+        assert_eq!(
+            resolved_agent_from_args(
+                &["opencoderust", "run", "hi"],
+                Some("dummy-custom"),
+                Some(config_agent)
+            ),
             "build"
         );
     }
