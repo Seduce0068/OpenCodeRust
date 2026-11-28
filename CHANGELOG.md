@@ -55,8 +55,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 全 feature で check / clippy / test (899 passed) が成功。`cargo nextest
   run --workspace` は 900 passed / 0 skipped
 
+### Added (2026-11-28)
+
+- `provider`: `ollama` を OpenAI-compatible 経路で concrete provider に登録
+  （baseURL 未設定時は既定 localhost:11434/v1、2026-11-28）
+- `cli`: `generate` の OpenAPI spec に 501 未実装ルートの `x-not-implemented`
+  フラグを追加（2026-11-28、swarm-coding R1-R6）
+
 ### Fixed
 
+- `docs`: USER_GUIDE に `config --check` を追加し、CLI リファレンスの
+  `run` / `tui` オプションを現行 `--help` へ更新（2026-11-28）
 - `tui`: clipboard テストの `/bin/true` / `/bin/false` による Broken pipe
   競合を排除し、stdin を消費するコマンドへ変更（2026-11-28）
 - `server`: PATCH /config の永続化失敗を `persisted: false` で可視化し、
