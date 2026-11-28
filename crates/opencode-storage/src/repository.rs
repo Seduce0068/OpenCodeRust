@@ -1145,6 +1145,33 @@ impl InputRepository {
         })
     }
 
+    /// メタデータを検証済み JSON 値ではなく生文字列で投入する。
+    ///
+    /// 破損 JSON を再現するテストシード用のヘルパ（`enqueue` は常に正当な JSON
+    /// へシリアライズするため破損行を作れない）。本番の wire 契約には影響しない。
+    #[doc(hidden)]
+    pub async fn enqueue_with_raw_metadata(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        metadata_json: &str,
+    ) -> Result<(), DatabaseError> {
+        let created_at = chrono::Utc::now().timestamp_millis();
+        let id = format!("in_{}_{}", created_at, uuid::Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO session_input (id, session_id, prompt, delivery, metadata, status, created_at) VALUES (?, ?, ?, NULL, ?, 'pending', ?)",
+        )
+        .bind(&id)
+        .bind(session_id)
+        .bind(prompt)
+        .bind(metadata_json)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DatabaseError::QueryError(e.to_string()))?;
+        Ok(())
+    }
+
     pub async fn list_pending_all(
         &self,
     ) -> Result<Vec<opencode_types::SessionInput>, DatabaseError> {
@@ -1169,6 +1196,66 @@ impl InputRepository {
         for row in rows {
             // 破損 metadata は黙って None にせず CorruptData として報告する（fail-loud）。
             let metadata = decode_input_metadata(&row.id, row.metadata.as_deref())?;
+            inputs.push(opencode_types::SessionInput {
+                id: row.id,
+                session_id: row.session_id,
+                prompt: row.prompt,
+                delivery: row.delivery,
+                metadata,
+                status: row.status,
+                created_at: row.created_at as u64,
+            });
+        }
+        Ok(inputs)
+    }
+
+    /// 起動時の `resume_queued_prompts` 専用 tolerant 版一覧。
+    ///
+    /// 破損 metadata を持つ pending 行は warn を残したうえで `mark_as_failed` に
+    /// より failed へ終端化し、一覧から除外する。破損行を残すと同じセッションの
+    /// 正常キューも `list_pending` の fail-loud で読めなくなるため、終端化して
+    /// 再開を妨げないようにする。DB クエリ自体の失敗は従来どおり `Err` を返す。
+    /// 通常 API が使う [`Self::list_pending_all`] の fail-loud 挙動は変更しない。
+    pub async fn list_pending_all_tolerant(
+        &self,
+    ) -> Result<Vec<opencode_types::SessionInput>, DatabaseError> {
+        #[derive(FromRow)]
+        struct InputRow {
+            id: String,
+            session_id: String,
+            prompt: String,
+            delivery: Option<String>,
+            metadata: Option<String>,
+            status: String,
+            created_at: i64,
+        }
+
+        let rows = sqlx::query_as::<_, InputRow>(
+            "SELECT id, session_id, prompt, delivery, metadata, status, created_at FROM session_input WHERE status = 'pending' ORDER BY created_at ASC, rowid ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DatabaseError::QueryError(e.to_string()))?;
+        let mut inputs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let metadata = match decode_input_metadata(&row.id, row.metadata.as_deref()) {
+                Ok(metadata) => metadata,
+                Err(_) => {
+                    // 保存値（トークン値等）は決してログへ出さず、ID とフィールド名だけを残す。
+                    tracing::warn!(
+                        input_id = %row.id,
+                        field = "metadata",
+                        "skipping corrupt queued prompt metadata at startup"
+                    );
+                    if self.mark_as_failed(&row.id).await.is_err() {
+                        tracing::warn!(
+                            input_id = %row.id,
+                            "failed to terminalize corrupt queued prompt at startup"
+                        );
+                    }
+                    continue;
+                }
+            };
             inputs.push(opencode_types::SessionInput {
                 id: row.id,
                 session_id: row.session_id,
@@ -2014,6 +2101,68 @@ mod input_repository_tests {
         assert!(
             matches!(result, Err(DatabaseError::CorruptData(_))),
             "corrupt metadata must be reported as CorruptData, not silently become None"
+        );
+    }
+
+    /// 起動時 tolerant 版: 破損行を warn + failed 終端化しつつ正常行を返すこと。
+    /// 通常 API の fail-loud は変更されないことも同時に固定する。
+    #[tokio::test]
+    async fn list_pending_all_tolerant_skips_corrupt_and_keeps_valid_rows() {
+        const SENTINEL: &str = "SENTINEL_TOLERANT_METADATA_TOKEN";
+        let database = Database::in_memory().await.expect("database initializes");
+        seed_input_with_metadata(
+            &database,
+            "corrupt-input",
+            &format!("{{\"api_key\":\"{SENTINEL}\" broken"),
+        )
+        .await;
+        let repository = InputRepository::new(database.pool().clone());
+        let valid = repository
+            .enqueue("session-1", "good prompt", None, None)
+            .await
+            .expect("valid input enqueued");
+
+        // 通常 API は従来どおり 1 行の破損で fail-loud。
+        let strict = repository.list_pending_all().await;
+        assert!(
+            matches!(strict, Err(DatabaseError::CorruptData(_))),
+            "regular list_pending_all must stay fail-loud"
+        );
+
+        let logs = LogBuffer::default();
+        let guard = tracing::subscriber::set_default(CaptureSubscriber::new(logs.clone()));
+        let pending = repository
+            .list_pending_all_tolerant()
+            .await
+            .expect("tolerant list must succeed");
+        drop(guard);
+
+        assert_eq!(
+            pending
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            [valid.id.as_str()],
+            "healthy rows must be returned"
+        );
+        let text = logs.text();
+        assert!(
+            text.contains("corrupt-input"),
+            "warn must identify the skipped row: {text}"
+        );
+        assert!(
+            !text.contains(SENTINEL),
+            "stored token must not leak into warn: {text}"
+        );
+
+        // 破損行は failed へ終端化され、通常一覧から消える。
+        let strict_after = repository
+            .list_pending_all()
+            .await
+            .expect("strict list works after terminalization");
+        assert!(
+            strict_after.iter().all(|item| item.id != "corrupt-input"),
+            "corrupt row must be terminalized"
         );
     }
 
