@@ -4830,7 +4830,30 @@ async fn handle_uninstall_command(
     Ok(())
 }
 
-async fn handle_generate_command() -> anyhow::Result<()> {
+/// CLI 側ハードコードの operations のうち、Rust server が 501 (`not_implemented`) を返す
+/// 未実装ルートの operationId。
+///
+/// 採用方針: 完全な server ルート導出は範囲外のため、既存ハードコードへフラグを付ける方式を採る。
+/// server 側の `not_implemented(...)` 呼び出し（vcs / commands / skill / lsp status /
+/// formatter status / shell / init / summarize / unrevert）と 1:1 で対応させる。
+/// 将来 spec を server ルートから導出する際はこの一覧を削除し、実ルートを参照すればよい。
+const NOT_IMPLEMENTED_OPERATION_IDS: &[&str] = &[
+    "vcsGet",
+    "commandList",
+    "skillList",
+    "lspStatus",
+    "formatterStatus",
+    "sessionUnrevert",
+    "sessionSummarize",
+    "sessionInit",
+    "sessionShell",
+];
+
+/// `generate` コマンドが出力する OpenAPI spec を組み立てる。
+///
+/// 本番 HTTP ハンドラ・wire 契約は変更しない。未実装ルートへ `x-not-implemented: true` を
+/// 付与するだけで、operationId / responses / x-codeSamples は従来どおり維持する。
+fn build_generate_openapi_spec() -> serde_json::Value {
     let mut paths: HashMap<String, serde_json::Map<String, serde_json::Value>> = HashMap::new();
     let operations: &[(&str, &str, &str)] = &[
         ("/health", "get", "health"),
@@ -4944,33 +4967,40 @@ async fn handle_generate_command() -> anyhow::Result<()> {
     ];
 
     for (path, method, operation_id) in operations {
+        let mut operation = serde_json::json!({
+            "operationId": operation_id,
+            "responses": { "200": { "description": "OK" } },
+            "x-codeSamples": [
+                {
+                    "lang": "js",
+                    "source": format!(
+                        "import {{ createOpencodeClient }} from \"@opencode-ai/sdk\"\n\nconst client = createOpencodeClient()\nawait client.{}({{\n  ...\n}})",
+                        operation_id
+                    )
+                }
+            ]
+        });
+        // 501 を返す未実装ルートのみフラグを付与し、生成クライアント利用者が
+        // runtime に到達する前に spec 上で区別できるようにする。
+        if NOT_IMPLEMENTED_OPERATION_IDS.contains(operation_id) {
+            operation["x-not-implemented"] = serde_json::json!(true);
+        }
         let entry = paths.entry((*path).to_string()).or_default();
-        entry.insert(
-            (*method).to_string(),
-            serde_json::json!({
-                "operationId": operation_id,
-                "responses": { "200": { "description": "OK" } },
-                "x-codeSamples": [
-                    {
-                        "lang": "js",
-                        "source": format!(
-                            "import {{ createOpencodeClient }} from \"@opencode-ai/sdk\"\n\nconst client = createOpencodeClient()\nawait client.{}({{\n  ...\n}})",
-                            operation_id
-                        )
-                    }
-                ]
-            }),
-        );
+        entry.insert((*method).to_string(), operation);
     }
 
-    let spec = serde_json::json!({
+    serde_json::json!({
         "openapi": "3.1.0",
         "info": {
             "title": OPENAPI_TITLE,
             "version": env!("CARGO_PKG_VERSION")
         },
         "paths": paths
-    });
+    })
+}
+
+async fn handle_generate_command() -> anyhow::Result<()> {
+    let spec = build_generate_openapi_spec();
     println!("{}", serde_json::to_string_pretty(&spec)?);
     Ok(())
 }
@@ -10294,5 +10324,110 @@ mod tests {
             .expect("message_delta の content が存在すること");
         assert_eq!(decoded, content, "loopback SSE で元文字列が保たれること");
         assert!(!decoded.contains('\u{FFFD}'));
+    }
+
+    /// 501 を返す未実装ルートに `x-not-implemented: true` が付き、実装済みルートには
+    /// 付かないことを固定する（R2-OA02）。全 operation を走査して集合そのものを比較するため、
+    /// フラグ付け忘れと過剰付与の両方を検出できる。
+    #[test]
+    fn generate_spec_not_implemented_flag_is_self_consistent() {
+        let spec = build_generate_openapi_spec();
+        let paths = spec
+            .get("paths")
+            .and_then(|v| v.as_object())
+            .expect("paths は object であること");
+
+        let mut flagged: Vec<String> = Vec::new();
+        for (path, methods) in paths {
+            let methods = methods
+                .as_object()
+                .expect("各 path の値は object であること");
+            for (method, operation) in methods {
+                let operation = operation
+                    .as_object()
+                    .expect("各 operation の値は object であること");
+                if let Some(value) = operation.get("x-not-implemented") {
+                    // フラグは true リテラルのみ許容する（文字列や偽値は不可）。
+                    assert_eq!(value, &serde_json::json!(true), "{} {}", path, method);
+                    flagged.push(format!("{} {}", path, method));
+                }
+            }
+        }
+        flagged.sort();
+
+        let mut expected: Vec<String> = [
+            "/vcs get",
+            "/command get",
+            "/skill get",
+            "/lsp get",
+            "/formatter get",
+            "/session/{id}/unrevert post",
+            "/session/{id}/summarize post",
+            "/session/{id}/init post",
+            "/session/{id}/shell post",
+        ]
+        .iter()
+        .map(|entry| (*entry).to_string())
+        .collect();
+        expected.sort();
+        assert_eq!(flagged, expected);
+    }
+
+    /// フラグ付与が既存 spec 出力（openapi / info / operationId / responses /
+    /// x-codeSamples）を壊さないことを固定する（R2-OA02）。
+    #[test]
+    fn generate_spec_preserves_existing_fields_for_all_operations() {
+        let spec = build_generate_openapi_spec();
+        assert_eq!(spec["openapi"].as_str(), Some("3.1.0"));
+        assert_eq!(spec["info"]["title"].as_str(), Some(OPENAPI_TITLE));
+        assert!(spec["info"]["version"]
+            .as_str()
+            .is_some_and(|version| !version.is_empty()));
+
+        let paths = spec
+            .get("paths")
+            .and_then(|v| v.as_object())
+            .expect("paths は object であること");
+        let mut count = 0usize;
+        for (path, methods) in paths {
+            let methods = methods
+                .as_object()
+                .expect("各 path の値は object であること");
+            for (method, operation) in methods {
+                let operation = operation
+                    .as_object()
+                    .expect("各 operation の値は object であること");
+                let operation_id = operation
+                    .get("operationId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| panic!("{} {} に operationId が必要", path, method));
+                assert!(!operation_id.is_empty(), "{} {}", path, method);
+                assert_eq!(
+                    operation["responses"]["200"]["description"].as_str(),
+                    Some("OK"),
+                    "{} {}",
+                    path,
+                    method
+                );
+                let samples = operation["x-codeSamples"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{} {} に x-codeSamples が必要", path, method));
+                assert_eq!(samples.len(), 1, "{} {}", path, method);
+                assert_eq!(
+                    samples[0]["lang"].as_str(),
+                    Some("js"),
+                    "{} {}",
+                    path,
+                    method
+                );
+                let source = samples[0]["source"]
+                    .as_str()
+                    .expect("x-codeSamples.source は文字列であること");
+                assert!(source.contains(operation_id), "{} {}", path, method);
+                count += 1;
+            }
+        }
+        // operations 配列の全エントリ（80 件）が従来どおり spec に残っていること。
+        assert_eq!(count, 80, "operation 数が不変であること");
     }
 }
