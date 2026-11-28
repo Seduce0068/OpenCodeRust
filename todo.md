@@ -41,8 +41,8 @@ status: current
     のみ許可、`..` とパーセントエンコード traversal を拒否、import は正規化済み URL）。
     file:// 生成は `Url::from_file_path` へ（Windows/特殊文字対応）。
   - 残存: lockfile/integrity 完全固定、完全な許可リスト、auth.fetch の URL/ヘッダ検証、
-    `$` ヘルパ、Deno `--allow-all`、信頼モデル ADR（4 主体の定義と例外手続き）。
-    Deno の `deno install --ignore-scripts` 対応は未確認（外部仕様）。
+    `$` ヘルパ、Deno `--allow-all`。信頼モデルと例外手続きは ADR-0010 に記録済み
+    （2026-11-28）。Deno の `deno install --ignore-scripts` 対応は未確認（外部仕様）。
 - [ ] **[H-04]** MCP 実行時依存の完全性検証（2 件は固定済み、残りに絞る）
   - `chrome-devtools-mcp` / `tavily-mcp` は Exact 固定済み。未対応は
     `@modelcontextprotocol/server-devtools` と `server-playwright` が公式 npm で
@@ -75,8 +75,9 @@ status: current
   — `cli/main.rs:147` / CFGMAP-01-R4 / 中
 - [ ] **CLIARG-05 が attach/TUI 経路に適用されない**
   — `cli/main.rs:2940` / CFGMAP-01-R4 / 中
-- [ ] **default_agent 配線の CLI 統合回帰テスト不足**
-  — `cli/main.rs:2978` / CFGMAP-01-R4 / 中
+- [x] **default_agent 配線の CLI 統合回帰テスト不足**
+  — 2026-11-28 対応済み（CLI 引列パース経由の回帰 8 件＋TUI 抽出 1 件）。
+    旧 `cli/main.rs:2978` は attach フラグ必須チェックで stale。完了セクション参照。
 - [ ] **[M-03]** 未接続クレートと責務重複（PTY）による責務分離の形骸化
   - 2026-11-19 対応済み: 外部参照 0 を再確認し、opencode-pty を workspace member から
     外しクレートごと削除（Cargo.lock のエントリも更新）。server 版 PtyManager は
@@ -1008,6 +1009,23 @@ status: current
   （2026-11-28、親が直接）
   - テストモジュールのみの使用で、通常ビルドの unused warning を解消。
     Cargo.lock 不変。
+- [x] **[CLI default_agent 回帰]** 引列パース経由のテストを追加
+  （2026-11-28、swarm-coding R1-R6）
+  - `--agent` 未指定 / 明示 / 空白 / 未知名、config 未知名 / 空白の各ケースを
+    Run 経由で固定。TUI は `OPENCODE_TUI_AGENT` 抽出のみを別テストで検証。
+  - 検証: `cargo test -p opencode-cli resolve_run_agent_name`（18 passed, exit 0）
+- [x] **[ADR-0010]** プラグイン信頼モデルを記録（2026-11-28、swarm-coding R1-R6）
+  - 信頼主体・境界ごとの検証責任・例外手続きと残課題（lockfile、許可リスト、
+    auth.fetch、`$`、Deno `--allow-all`）を明記。docs/README.md の索引にも接続。
+  - 検証: markdownlint 0 issues / OKF validator all passed。
+- [x] **[テスト信頼性]** MCP auth store の env 競合フレークを修正
+  （2026-11-28、親が直接）
+  - auth.rs / oauth.rs のテストで共有 Mutex を保持し、process-global な
+    `OPENCODE_MCP_AUTH_FILE` の操作を直列化。
+  - 検証: `cargo test -p opencode-mcp` を並列で2回連続実行し 128 passed。
+- [x] **[規約整合]** AGENTS.md の検証コマンドを README/CI 正本へ一致
+  （2026-11-28、親が直接）
+  - check → test → clippy → release build の4コマンド・順序・文字列を完全一致。
 
 ## メモ
 
@@ -1016,8 +1034,13 @@ status: current
   書式制御文字キーのマスク回避、秘密キー配下 object/array の再帰マスク、extra の
   全ノード計上と最終丸め、501 の experimental 固有文言、NO_PROXY ガード、
   ヘッダ完全読み取り。却下/残存: 50ms sleep のチャンク分割は決定的でない、
-  request_id の系列差、早期 return の完了ログ欠落、MCP auth store の env 競合
-  フレーク（単体・全体・直列いずれも再現せず）。
+  request_id の系列差、早期 return の完了ログ欠落。MCP auth store の env 競合
+  フレークはイテレーション3で根本修正（共有ロック）済み。
+- 2026-11-28 swarm-coding イテレーション3: R2 2件 → R4 1件 → R5 親がRuntime Proof
+  で採用 → R6 検証。採用: AGENTS.md の検証コマンドを README/CI の4コマンドへ
+  完全一致、CLI ヘルパを Run 経路へ限定し TUI は別テストで抽出のみ検証、
+  auth.rs / oauth.rs のテスト環境変数を共有ロックで直列化。残存: ヘルパの
+  レジストリはビルトインのみ（config 定義カスタムエージェントは別経路）。
 
 - 2026-11-28 swarm-coding イテレーション1: R1 6観点 → R2 2件 + R3 1件 →
   R4 3件 → R5 親が採用指摘を修正 → R6 検証。R4 の参照行ずれ（501/404、
