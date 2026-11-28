@@ -175,8 +175,14 @@ pub fn compute_diff(
                     })
                     .collect();
             }
-            Err(e) => {
-                tracing::warn!("Failed to compute snapshot diff: {}", e);
+            Err(_) => {
+                // A failed snapshot diff must stay distinguishable from a
+                // genuinely empty one. Log a fixed event only: the underlying
+                // error may carry paths, hashes or raw git output.
+                tracing::warn!(
+                    event = "snapshot_diff_failed",
+                    "snapshot diff computation failed; diffs treated as empty"
+                );
             }
         }
     }
@@ -580,6 +586,7 @@ impl SessionSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message_v2::{CacheTokens, ModelRef, StepTokens, UserTime};
     use async_trait::async_trait;
     use futures::stream;
     use opencode_provider::{ChatResponse, Choice, ModelInfo, ProviderError, StreamResult, Usage};
@@ -1149,5 +1156,103 @@ mod tests {
         );
         // 構造化 error が保持されているため、この非露出チェックは失敗する。
         assert_no_leak_in_warn(&events[0]);
+    }
+
+    /// StepStart/StepFinish の snapshot を持つメッセージを組み立てる。
+    fn messages_with_snapshots(from: &str, to: &str) -> Vec<MessageWithParts> {
+        let info = MessageInfo::User {
+            id: "msg_snapshot".to_string(),
+            session_id: "sess_snapshot".to_string(),
+            time: UserTime { created: 0 },
+            agent: "main".to_string(),
+            model: ModelRef {
+                provider_id: "mock".to_string(),
+                model_id: "mock-model".to_string(),
+            },
+            format: None,
+            summary: None,
+            system: None,
+            tools: None,
+            variant: None,
+        };
+        vec![MessageWithParts {
+            info,
+            parts: vec![
+                Part::StepStart(StepStartPart {
+                    id: "prt_start".to_string(),
+                    session_id: "sess_snapshot".to_string(),
+                    message_id: "msg_snapshot".to_string(),
+                    snapshot: Some(from.to_string()),
+                }),
+                Part::StepFinish(StepFinishPart {
+                    id: "prt_finish".to_string(),
+                    session_id: "sess_snapshot".to_string(),
+                    message_id: "msg_snapshot".to_string(),
+                    reason: "stop".to_string(),
+                    snapshot: Some(to.to_string()),
+                    cost: 0.0,
+                    tokens: StepTokens {
+                        total: Some(0),
+                        input: 0,
+                        output: 0,
+                        reasoning: 0,
+                        cache: CacheTokens { read: 0, write: 0 },
+                    },
+                }),
+            ],
+        }]
+    }
+
+    /// 回帰: 不正ハッシュによる git 失敗は零変更として扱いつつ、
+    /// 固定 event の warn で「失敗」と「空差分」を区別できること。
+    #[test]
+    fn test_compute_diff_warns_on_failed_snapshot_diff_without_leaking() {
+        let capture = WarnCapture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let root = temp.path();
+            std::fs::write(root.join("summary.txt"), "v1\n").expect("write file");
+            let _ = Snapshot::track(root).expect("track snapshot");
+
+            let bad_hash = "secret-hash-leak-marker-91";
+            let messages = messages_with_snapshots(bad_hash, bad_hash);
+            let diffs = compute_diff(&messages, root);
+            assert!(diffs.is_empty(), "failed diff must yield no diffs");
+        });
+
+        let events = capture.events.lock().expect("mutex poisoned");
+        assert_eq!(events.len(), 1, "a failed diff must warn exactly once");
+        assert_eq!(events[0].0, "snapshot_diff_failed");
+        assert!(
+            events[0].1.contains("snapshot diff computation failed"),
+            "warning must state that the diff failed"
+        );
+        assert_no_leak_in_warn(&events[0]);
+    }
+
+    /// 回帰: 本当に差分が empty の場合は warn を出さず、
+    /// 上記の失敗経路と明確に区別できること。
+    #[test]
+    fn test_compute_diff_empty_diff_does_not_warn() {
+        let capture = WarnCapture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let root = temp.path();
+            std::fs::write(root.join("summary.txt"), "v1\n").expect("write file");
+            let hash = Snapshot::track(root).expect("track snapshot");
+
+            let messages = messages_with_snapshots(&hash, &hash);
+            let diffs = compute_diff(&messages, root);
+            assert!(
+                diffs.is_empty(),
+                "identical snapshots must yield an empty diff"
+            );
+        });
+
+        let events = capture.events.lock().expect("mutex poisoned");
+        assert!(
+            events.is_empty(),
+            "an empty diff must not emit a failure warning"
+        );
     }
 }

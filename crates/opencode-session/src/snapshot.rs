@@ -146,9 +146,24 @@ impl Snapshot {
     }
 
     pub fn diff(directory: &Path, from_hash: &str) -> Result<Vec<super::FileDiff>> {
-        let git_dir = ensure_snapshot_repo(directory)?;
-        git_add_all(directory, &git_dir)?;
-        let output = git_output(
+        Self::diff_with_git_ops(directory, from_hash, git_output)
+    }
+
+    /// `diff` with the git probe injectable, so a failed `git diff` can be
+    /// exercised deterministically in tests.
+    fn diff_with_git_ops<F>(
+        directory: &Path,
+        from_hash: &str,
+        diff_git: F,
+    ) -> Result<Vec<super::FileDiff>>
+    where
+        F: Fn(&Path, &Path, &[&str]) -> Result<Output>,
+    {
+        // Every failure on this path becomes a fixed error: git diagnostics
+        // carry paths, snapshot hashes and raw stderr, none of which may leak.
+        let git_dir = ensure_snapshot_repo(directory).map_err(|_| diff_failure())?;
+        git_add_all(directory, &git_dir).map_err(|_| diff_failure())?;
+        let output = diff_git(
             directory,
             &git_dir,
             &[
@@ -163,49 +178,35 @@ impl Snapshot {
                 "--",
                 ".",
             ],
-        );
-
-        let mut diffs = Vec::new();
-
-        if let Ok(output) = output {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 3 {
-                    let is_binary = parts[0] == "-" && parts[1] == "-";
-                    let additions = if is_binary {
-                        0
-                    } else {
-                        parts[0].parse::<u64>().unwrap_or(0)
-                    };
-                    let deletions = if is_binary {
-                        0
-                    } else {
-                        parts[1].parse::<u64>().unwrap_or(0)
-                    };
-                    let path = parts[2].to_string();
-                    diffs.push(super::FileDiff {
-                        path,
-                        additions,
-                        deletions,
-                    });
-                }
-            }
+        )
+        .map_err(|_| diff_failure())?;
+        if !output.status.success() {
+            return Err(diff_failure());
         }
-
-        Ok(diffs)
+        Ok(parse_numstat(&output))
     }
 
     /// Compute diff between two git refs (matching TS `Snapshot.diffFull`).
     ///
     /// Runs `git diff --numstat --no-renames <from> <to> -- .` to get per-file
-    /// addition/deletion counts, then `git diff --name-status --no-renames <from> <to> -- .`
-    /// to determine whether each file was added, deleted, or modified.
+    /// addition/deletion counts. A failed git command is returned as a
+    /// sanitized `Err` and is never reported as an empty diff.
     pub fn diff_full(directory: &Path, from: &str, to: &str) -> Result<Vec<super::FileDiff>> {
-        let git_dir = ensure_snapshot_repo(directory)?;
-        let numstat_output = git_output(
+        Self::diff_full_with_git_ops(directory, from, to, git_output)
+    }
+
+    /// `diff_full` with the git probe injectable for deterministic failure tests.
+    fn diff_full_with_git_ops<F>(
+        directory: &Path,
+        from: &str,
+        to: &str,
+        diff_git: F,
+    ) -> Result<Vec<super::FileDiff>>
+    where
+        F: Fn(&Path, &Path, &[&str]) -> Result<Output>,
+    {
+        let git_dir = ensure_snapshot_repo(directory).map_err(|_| diff_failure())?;
+        let output = diff_git(
             directory,
             &git_dir,
             &[
@@ -222,40 +223,53 @@ impl Snapshot {
                 "--",
                 ".",
             ],
-        );
-
-        let mut diffs = Vec::new();
-
-        if let Ok(output) = numstat_output {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 3 {
-                    let is_binary = parts[0] == "-" && parts[1] == "-";
-                    let additions = if is_binary {
-                        0
-                    } else {
-                        parts[0].parse::<u64>().unwrap_or(0)
-                    };
-                    let deletions = if is_binary {
-                        0
-                    } else {
-                        parts[1].parse::<u64>().unwrap_or(0)
-                    };
-                    let path = parts[2].to_string();
-                    diffs.push(super::FileDiff {
-                        path,
-                        additions,
-                        deletions,
-                    });
-                }
-            }
+        )
+        .map_err(|_| diff_failure())?;
+        if !output.status.success() {
+            return Err(diff_failure());
         }
-
-        Ok(diffs)
+        Ok(parse_numstat(&output))
     }
+}
+
+/// Fixed error for any git failure on the diff path.
+///
+/// Git's own diagnostics contain paths, hashes and raw stderr. Building a new
+/// error instead of wrapping the original keeps all of them out of the error
+/// chain as well as out of `Display`.
+fn diff_failure() -> anyhow::Error {
+    anyhow::anyhow!("snapshot diff failed")
+}
+
+/// Parse `git diff --numstat` output. An empty output means a genuinely empty
+/// diff, which is distinct from a failed command (handled by the caller).
+fn parse_numstat(output: &Output) -> Vec<super::FileDiff> {
+    let mut diffs = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 3 {
+            let is_binary = parts[0] == "-" && parts[1] == "-";
+            let additions = if is_binary {
+                0
+            } else {
+                parts[0].parse::<u64>().unwrap_or(0)
+            };
+            let deletions = if is_binary {
+                0
+            } else {
+                parts[1].parse::<u64>().unwrap_or(0)
+            };
+            diffs.push(super::FileDiff {
+                path: parts[2].to_string(),
+                additions,
+                deletions,
+            });
+        }
+    }
+    diffs
 }
 
 impl Default for Snapshot {
@@ -626,6 +640,101 @@ mod tests {
             fs::read_to_string(&bad).expect("read bad"),
             "changed\n",
             "unrestorable file must be left untouched"
+        );
+    }
+
+    /// 回帰: 失敗した `git diff` は空差分ではなく Err として伝播し、
+    /// 注入エラーの本文もスナップショットもエラー文言に漏れないこと。
+    #[test]
+    fn diff_returns_err_when_git_fails_without_leaking() {
+        let temp = tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::write(root.join("diff_failure.txt"), "v1\n").expect("write file");
+        let hash = Snapshot::track(root).expect("track snapshot");
+
+        let result = Snapshot::diff_with_git_ops(root, &hash, |_directory, _git_dir, _args| {
+            anyhow::bail!("secret-diff-error-leak-marker-{}", hash)
+        });
+
+        let err = result.expect_err("injected git failure must be returned as Err");
+        let rendered = err.to_string();
+        assert_eq!(rendered, "snapshot diff failed");
+        assert!(!rendered.contains("leak-marker"), "raw error must not leak");
+        assert!(!rendered.contains(hash.as_str()), "hash must not leak");
+    }
+
+    /// 回帰: 非ゼロ終了の git 出力も空差分として扱わず、生 stderr を漏らさない。
+    #[test]
+    fn diff_returns_err_when_git_exits_nonzero_without_leaking() {
+        let temp = tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::write(root.join("diff_status.txt"), "v1\n").expect("write file");
+        let hash = Snapshot::track(root).expect("track snapshot");
+
+        let result = Snapshot::diff_with_git_ops(root, &hash, |_directory, _git_dir, _args| {
+            let mut output = std::process::Command::new("git")
+                .arg("not-a-git-subcommand")
+                .output()
+                .expect("produce a failed git status");
+            output.stderr = b"secret stderr leak-marker-92".to_vec();
+            Ok(output)
+        });
+
+        let err = result.expect_err("non-zero git status must be returned as Err");
+        let rendered = err.to_string();
+        assert_eq!(rendered, "snapshot diff failed");
+        assert!(
+            !rendered.contains("leak-marker"),
+            "raw stderr must not leak"
+        );
+    }
+
+    /// 回帰: `diff_full` も失敗を握り潰さず、サニタイズ済み Err を返すこと。
+    #[test]
+    fn diff_full_returns_err_when_git_fails_without_leaking() {
+        let temp = tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::write(root.join("diff_full_failure.txt"), "v1\n").expect("write file");
+        let from = Snapshot::track(root).expect("track snapshot");
+
+        let result = Snapshot::diff_full_with_git_ops(root, &from, &from, |_d, _g, args| {
+            anyhow::bail!("secret-diff-full-error-leak-marker-{}", args.join(" "))
+        });
+
+        let err = result.expect_err("injected git failure must be returned as Err");
+        let rendered = err.to_string();
+        assert_eq!(rendered, "snapshot diff failed");
+        assert!(!rendered.contains("leak-marker"), "raw error must not leak");
+        assert!(!rendered.contains(from.as_str()), "hash must not leak");
+    }
+
+    /// 回帰: git が成功して出力が空の場合は、失敗ではなく空差分として返ること。
+    #[test]
+    fn diff_returns_empty_when_worktree_is_unchanged() {
+        let temp = tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::write(root.join("unchanged.txt"), "v1\n").expect("write file");
+        let hash = Snapshot::track(root).expect("track snapshot");
+
+        let diffs = Snapshot::diff(root, &hash).expect("diff must succeed");
+        assert!(
+            diffs.is_empty(),
+            "an unchanged worktree must yield an empty diff, not an error"
+        );
+    }
+
+    /// 回帰: 同一スナップショット間の `diff_full` も空差分として返ること。
+    #[test]
+    fn diff_full_returns_empty_for_identical_snapshots() {
+        let temp = tempdir().expect("temp dir");
+        let root = temp.path();
+        fs::write(root.join("identical.txt"), "v1\n").expect("write file");
+        let hash = Snapshot::track(root).expect("track snapshot");
+
+        let diffs = Snapshot::diff_full(root, &hash, &hash).expect("diff_full must succeed");
+        assert!(
+            diffs.is_empty(),
+            "identical snapshots must yield an empty diff, not an error"
         );
     }
 }
