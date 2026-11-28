@@ -28,11 +28,12 @@ status: current
   - 2026-11-28 対応済み: Option 戻り値と early return を除去し、bind / local_addr
     失敗を `expect` による明示失敗へ変更。既存アサーションと NO_PROXY ガード維持。
   - 検証: `cargo test -p opencode-provider anthropic_stream`（3 passed, exit 0）
-- [ ] **破損した session_input.metadata 1 行でサーバ起動が失敗する**
-  — `repository.rs:1171` / `server.rs:2566` / R2-ER / high / confirmed
-  - `list_pending_all()` の CorruptData が `resume_queued_prompts` の `?` で
-    伝播し、ルーター構築前に起動中止。tolerant 経路を追加し、通常 API の
-    fail-loud は維持する。
+- [x] **破損した session_input.metadata 1 行でサーバ起動が失敗する**
+  — `repository.rs:1219` / `routes.rs:4090` / R2-ER / high / confirmed
+  - 2026-11-28 対応済み: `list_pending_all_tolerant` を追加し、破損行を warn＋
+    failed 終端化、起動時 resume のみを切り替え。通常 API の fail-loud 維持。
+  - 検証: `cargo test -p opencode-server`
+    `resume_queued_prompts_tolerates_one_corrupt_row`（exit 0）
 - [x] **ユーザー向け案内が存在しない `opencode` コマンドを指示する**
   — `cli/main.rs:3798, 5258, 5308, 5351` / R5-VU / high / confirmed
   - 2026-11-28 対応済み: `BIN_NAME` 定数を導入し、認証・upgrade・MCP 案内を
@@ -54,18 +55,21 @@ status: current
     判明し差し戻し。本番 ToolContext 生成箇所（executor.rs / main.rs / prompt.rs）
     への `LspClientRegistry` 構築・`with_lsp_registry` 注入が必要（ライフサイクル
     設計を含むためユーザー承認待ち）。feature 追加のみで LSP 対応と説明しない。
-- [ ] **`/log` の `message` に機微情報マスクが未適用**
-  — `routes.rs:7363-7379` / R4-OB / confirmed
-  - `extra` はマスク済みだが `message` は制御文字除去のみ。`token=...` 等が
-    ログへ永続化される。`redact_sensitive_detail()` 相当を適用する。
+- [x] **`/log` の `message` に機微情報マスクが未適用**
+  — `routes.rs:7295, 7380` / R4-OB / confirmed
+  - 2026-11-28 対応済み: `redacted_log_message`（sanitize → redact → 再 sanitize）
+    を適用し 4096 制限と extra 構造化を維持。ダミー トークン非露出の回帰追加。
+  - 検証: `cargo test -p opencode-server log_observability_tests`（6 passed, exit 0）
 - [ ] **PATCH /config の永続化失敗が 200 成功として返る**
   — `routes.rs:4825-4829` / R4-DR / confirmed
   - warn のみで継続し、再起動後に PATCH 内容が黙って失われる。
     `persisted: false` または 5xx を返し README にも注記する。
-- [ ] **機微キーの複数語値が redaction budget=1 で漏れる**
-  — `error.rs:60-89, 198-205` / R2-ER / confirmed
-  - 2 語目で `redact_next` が false になり後続語が残る。コメント通りの
-    「新しいキーまで伏せる」実装と複数語テストを追加する。
+- [x] **機微キーの複数語値が redaction budget=1 で漏れる**
+  — `error.rs:86-134` / R2-ER / confirmed
+  - 2026-11-28 対応済み: 語数上限を撤廃し、既知ログフィールド境界か末尾の
+    結果語でのみ解除。値途中の結果語や `def=123` 形式の値内部代入は境界と
+    誤認しない（R4-iter7 の3指摘を R5 で修正）。
+  - 検証: `cargo test -p opencode-server error::tests`（25 passed, exit 0）
 - [ ] **find_text/find_files の再帰が symlink 循環で無限再帰する**
   — `routes.rs:5806-5815, 5907-5915` / R3-IV / confirmed
   - `is_within_root` は canonicalize 後の starts_with のみで visited/深度上限が
@@ -1161,6 +1165,15 @@ status: current
 
 ## メモ
 
+- 2026-11-28 swarm-coding イテレーション7: R2 2件 → R4 1件 → R5 親が
+  Runtime Proof で上位3指摘を修正 → R6 検証。採用: /log message の redact、
+  起動時キュー破損の tolerant 化、redaction の語数上限撤廃と既知フィールド
+  境界／末尾結果語解除。残存（R4 指摘のうち設計判断/低優先）:
+  `enqueue_with_raw_metadata` が `#[doc(hidden)] pub` で本番から呼べる
+  (`repository.rs:1148-1173`)、mark_as_failed 失敗時に当該セッションが
+  起動ごとに詰まる (`repository.rs:1250-1255`)、破損 warn の二重発行、
+  resume テストの破損 ID assert が空振り、`routes.rs:11725-11739` の
+  2 秒ポーリングが再スケジュール最大 31 秒と矛盾する可能性。
 - 2026-11-28 swarm-coding イテレーション6: R2 3件 → R4 1件 → R5 親が
   Runtime Proof で採用/却下 → R6 検証。採用: Anthropic モックの明示失敗化、
   CLI 案内文の BIN_NAME 統一（env! 化とサブコマンド走査拡張）。
