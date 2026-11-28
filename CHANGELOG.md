@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   anthropic / batch / loader / grep / cli / server / lsp / tui / mcp)、
   テスト総数 594 → 3495 件（all-features は 3494 件）
 
+- `docs`: parity ギャップの暫定優先度表（G-01〜G-12）を追加。確認済み事実・
+  未確認事項・次のアクションを分離し、合意待ち / external_required を明記
+  （2026-11-28、swarm-coding R1-R6）
+
 ### Changed
 
 - 依存更新: `notify` 8.2.1 → 8.2.2、`toml` 1.1.8 → 1.2.1、
@@ -53,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `cli`: config 定義のカスタムエージェントを `default_agent` に設定する経路の
+  回帰テストを追加（2026-11-28、swarm-coding R1-R6）
+- `docs`: ADR-0009 / MAPPING.md / todo.md の `/experimental/generate` 参照行を
+  現在の routes.rs に合わせて更新（2026-11-28）
 - `mcp`: auth store テストの process-global env 競合を共有ロックで直列化し、
   並列実行時のフレークを解消（2026-11-28、swarm-coding R1-R6）
 - `cli`: `default_agent` の CLI 引列パース経由回帰テストを追加
