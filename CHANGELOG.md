@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mcp`: RFC 8707 の resource indicator を永続化し、再起動後の認可・トークン
+  要求の双方で保持（2026-11-28、swarm-coding R1-R6）
+- `provider`: azure ストリーミングにループバック実 HTTP ハーネスを追加し、
+  分段行・UTF-8 境界・終端 flush を実経路で検証（2026-11-28）
+- `server`: `/log` の `extra` を構造化フィールド化しつつ秘密マスク・制御文字
+  除去・文字数上限を維持。prompt/stream に相関 ID 付きの開始・完了・切断ログ
+  を追加（2026-11-28、swarm-coding R1-R6）
+- `deps`: `opencode-watcher` の `serde_json` を dev-dependencies へ移動
+  （2026-11-28）
 - `server`: GET /config と PATCH 応答の秘密マスキングを provider 配下から全設定へ
   拡張。`env` / `environment` / `headers` の任意キー・大文字・入れ子値と、
   `secretKey` / `authToken` / `passphrase` 等の別名をカバー
