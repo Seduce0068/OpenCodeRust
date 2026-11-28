@@ -44,6 +44,12 @@ use opencode_tool::{create_default_registry, ToolContext};
 use opencode_types::{MessagePart, Session, SessionMessage};
 use tracing_subscriber::layer::SubscriberExt;
 
+/// ユーザー向け案内で示す実行ファイル名の単一情報源。
+///
+/// `CARGO_BIN_NAME` により `Cargo.toml` の `[[bin]] name` と常に一致する。
+/// clap の `#[command(name = ...)]` も同じ値であることをテストで固定する。
+const BIN_NAME: &str = env!("CARGO_BIN_NAME");
+
 /// ホストとポートを `host:port` 形式へ整形する（IPv6 対応・後方互換）。
 ///
 /// ':' を含むホスト（IPv6）は角括弧で囲んで `[host]:port` を返す。
@@ -3789,7 +3795,12 @@ const INTERACTIVE_HELP_TIPS: &[&str] = &[
 
 /// 実装内部の比較対象（parity 等）や実装言語に触れず、利用者に起きる挙動だけを伝える。
 const MODEL_REFRESH_NOTICE: &str = "Note: model cache refresh is not available yet; providers are loaded from the current environment.";
-const URL_LOGIN_UNSUPPORTED_NOTICE: &str = "Well-known URL login is not supported yet. Use `opencode auth login <provider> --token ...` instead.";
+fn url_login_unsupported_notice() -> String {
+    format!(
+        "Well-known URL login is not supported yet. Use `{bin} auth login <provider> --token ...` instead.",
+        bin = BIN_NAME
+    )
+}
 const OPENAPI_TITLE: &str = "OpenCode API";
 
 fn show_help() {
@@ -4759,7 +4770,10 @@ async fn handle_upgrade_command(
 
     let current = env!("CARGO_PKG_VERSION").trim_start_matches('v');
     if current == target {
-        println!("opencode upgrade skipped: {} is already installed", target);
+        println!(
+            "{} upgrade skipped: {} is already installed",
+            BIN_NAME, target
+        );
         return Ok(());
     }
 
@@ -5243,7 +5257,17 @@ fn provider_env_var(provider: &str) -> Option<&'static str> {
 /// トークン値は一切含めない（ログ・エラーへの漏洩を防ぐ）。
 fn auth_login_token_guidance(provider: &str, env_var: &str) -> String {
     format!(
-        "Interactive token entry is unavailable or was cancelled. Provide the token via --token <TOKEN> or the {env_var} environment variable:\n  opencode auth login {provider} --token <TOKEN>\n  export {env_var}=<TOKEN>"
+        "Interactive token entry is unavailable or was cancelled. Provide the token via --token <TOKEN> or the {env_var} environment variable:\n  {bin} auth login {provider} --token <TOKEN>\n  export {env_var}=<TOKEN>",
+        bin = BIN_NAME
+    )
+}
+
+/// 未知名プロバイダのエラー案内。サポート一覧の表示コマンドを実バイナリ名で示す。
+fn unknown_provider_notice(provider: &str) -> String {
+    format!(
+        "Unknown provider: {}. Run `{bin} auth list` to see supported providers.",
+        provider,
+        bin = BIN_NAME
     )
 }
 
@@ -5277,14 +5301,11 @@ async fn handle_auth_command(action: AuthCommands) -> anyhow::Result<()> {
             };
 
             if provider.starts_with("http://") || provider.starts_with("https://") {
-                anyhow::bail!("{}", URL_LOGIN_UNSUPPORTED_NOTICE);
+                anyhow::bail!("{}", url_login_unsupported_notice());
             }
 
             let Some(env_var) = provider_env_var(&provider) else {
-                anyhow::bail!(
-                    "Unknown provider: {}. Run `opencode auth list` to see supported providers.",
-                    provider
-                );
+                anyhow::bail!("{}", unknown_provider_notice(&provider));
             };
 
             let value = if let Some(token) = token {
@@ -5327,10 +5348,7 @@ async fn handle_auth_command(action: AuthCommands) -> anyhow::Result<()> {
             };
 
             let Some(env_var) = provider_env_var(&provider) else {
-                anyhow::bail!(
-                    "Unknown provider: {}. Run `opencode auth list` to see supported providers.",
-                    provider
-                );
+                anyhow::bail!("{}", unknown_provider_notice(&provider));
             };
 
             std::env::remove_var(env_var);
@@ -5940,7 +5958,10 @@ async fn handle_mcp_command(server: String, action: McpCommands) -> anyhow::Resu
             }
 
             let name = name.ok_or_else(|| {
-                anyhow::anyhow!("Missing MCP server name. Use `opencode mcp auth <name>`.")
+                anyhow::anyhow!(
+                    "Missing MCP server name. Use `{} mcp auth <name>`.",
+                    BIN_NAME
+                )
             })?;
 
             if authenticate {
@@ -5972,7 +5993,10 @@ async fn handle_mcp_command(server: String, action: McpCommands) -> anyhow::Resu
         }
         McpCommands::Logout { name } => {
             let name = name.ok_or_else(|| {
-                anyhow::anyhow!("Missing MCP server name. Use `opencode mcp logout <name>`.")
+                anyhow::anyhow!(
+                    "Missing MCP server name. Use `{} mcp logout <name>`.",
+                    BIN_NAME
+                )
             })?;
             let endpoint = server_url(&server, &format!("/mcp/{}/auth", name));
             let _: serde_json::Value =
@@ -7365,7 +7389,7 @@ async fn handle_github_command(action: GithubCommands) -> anyhow::Result<()> {
                 .output()
                 .map_err(|e| anyhow::anyhow!("Failed to run git: {}", e))?;
             if !git_check.status.success() {
-                anyhow::bail!("Run `opencode github install` inside a git repository.");
+                anyhow::bail!("Run `{} github install` inside a git repository.", BIN_NAME);
             }
 
             let remote = ProcessCommand::new("git")
@@ -7950,7 +7974,7 @@ mod tests {
     #[test]
     fn command_name_and_about() {
         let cmd = Cli::command();
-        assert_eq!(cmd.get_name(), "opencoderust");
+        assert_eq!(cmd.get_name(), BIN_NAME);
         assert!(cmd.get_about().is_some());
     }
 
@@ -7967,11 +7991,8 @@ mod tests {
 
     #[test]
     fn user_facing_notices_avoid_internal_implementation_terms() {
-        for notice in [
-            MODEL_REFRESH_NOTICE,
-            URL_LOGIN_UNSUPPORTED_NOTICE,
-            OPENAPI_TITLE,
-        ] {
+        let url_notice = url_login_unsupported_notice();
+        for notice in [MODEL_REFRESH_NOTICE, url_notice.as_str(), OPENAPI_TITLE] {
             let lower = notice.to_ascii_lowercase();
             assert!(!lower.contains("parity"), "{notice}");
             assert!(!lower.contains("rust rewrite"), "{notice}");
@@ -7979,8 +8000,65 @@ mod tests {
             assert!(!lower.contains("not fully wired"), "{notice}");
         }
         // 代替手段は案内するが、トークン値らしき文字列は出さない。
-        assert!(URL_LOGIN_UNSUPPORTED_NOTICE.contains("--token"));
-        assert!(!URL_LOGIN_UNSUPPORTED_NOTICE.contains("sk-"));
+        assert!(url_notice.contains("--token"));
+        assert!(!url_notice.contains("sk-"));
+    }
+
+    #[test]
+    fn user_facing_guidance_uses_installed_binary_name() {
+        let url_notice = url_login_unsupported_notice();
+        let token_guidance = auth_login_token_guidance("anthropic", "ANTHROPIC_API_KEY");
+        let unknown_provider = unknown_provider_notice("does-not-exist");
+        let stale_bin = "opencode";
+        for notice in [
+            url_notice.as_str(),
+            token_guidance.as_str(),
+            unknown_provider.as_str(),
+        ] {
+            assert!(
+                notice.contains(BIN_NAME),
+                "guidance must name the installed binary: {notice}"
+            );
+            assert!(
+                !notice.contains(format!("`{stale_bin} ").as_str()),
+                "stale command guidance in: {notice}"
+            );
+            assert!(
+                !notice.contains(format!("\n  {stale_bin} ").as_str()),
+                "stale command guidance in: {notice}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_stale_opencode_command_in_user_facing_source() {
+        let source = include_str!("main.rs");
+        let stale_bin = "opencode";
+        // コマンド案内のパターンのみを検出する。ブランド表記（about/version）や
+        // パス・URL・設定ファイル名・ワークフローテンプレートは対象外。
+        let commands = [
+            "auth", "upgrade", "mcp", "github", "pr", "session", "debug", "serve", "run", "tui",
+            "config", "models", "stats", "db", "agent", "export", "import", "generate", "version",
+            "attach", "web", "acp",
+        ];
+        let stale_command_patterns: Vec<String> = [
+            format!("`{stale_bin} "),    // バッククォートで囲んだコマンド例
+            format!("\"{stale_bin} "),   // 文字列起始の通知
+            format!("\n  {stale_bin} "), // 複数行案内のコマンド行
+        ]
+        .into_iter()
+        .chain(
+            commands
+                .iter()
+                .map(|command| format!("{stale_bin} {command}")),
+        )
+        .collect();
+        for pattern in &stale_command_patterns {
+            assert!(
+                !source.contains(pattern.as_str()),
+                "stale command guidance left in main.rs: {pattern}"
+            );
+        }
     }
 
     #[test]
