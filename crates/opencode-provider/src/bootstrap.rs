@@ -2330,6 +2330,23 @@ fn create_concrete_provider(
                 base_url, api_key,
             )))
         }
+        "ollama" => {
+            // 採用方針: self-hosted のローカル LLM (Ollama) は OpenAI-compatible
+            // 経路で扱う。Ollama の /v1 API は Chat Completions と互換なので、
+            // 専用クライアントや新規依存を追加せず OpenAIProvider を再利用する。
+            // ローカルサーバーは認証を要求しないのが通常なので api key は省略可とし、
+            // RuntimeProvider の文字列スロットを埋めるための固定ダミー値のみを使う
+            // （実秘密情報なし、外部送信なし、設定キー/wire 契約は不変）。
+            // baseURL は provider options の既存キーを優先し、未設定なら Ollama の
+            // 既定ローカルエンドポイントへフォールバックする。
+            let base_url = provider_base_url(provider)
+                .unwrap_or_else(|| "http://localhost:11434/v1".to_string());
+            let api_key = provider_secret(provider, &[])
+                .unwrap_or_else(|| "ollama-local-no-auth".to_string());
+            Some(Arc::new(OpenAIProvider::openai_compatible(
+                base_url, api_key,
+            )))
+        }
         "google" => {
             let api_key = provider_secret(
                 provider,
@@ -2655,6 +2672,16 @@ fn register_fallback_env_providers(registry: &mut ProviderRegistry) {
     ];
 
     for (provider_id, env_keys) in fallback {
+        // 設定由来で既に登録済みの provider を env 由来の既定値で上書きしない。
+        // ollama のような設定エントリが追加された場合も env fallback は
+        // 欠けている provider だけを補う（H-04/R4-iter10 の回帰）。
+        if registry
+            .list()
+            .iter()
+            .any(|provider| provider.id() == provider_id)
+        {
+            continue;
+        }
         let state = ProviderState {
             id: provider_id.to_string(),
             name: provider_id.to_string(),
@@ -2725,12 +2752,14 @@ fn bootstrap_registry(
         }
     }
 
+    // registry が空の場合だけでなく、設定由来の provider が存在する場合も
+    // 欠けている provider を env から補う（重複は上のガードで回避）。
     if registry.list().is_empty() {
         tracing::debug!(
             "No providers registered from bootstrap state, falling back to direct env registration"
         );
-        register_fallback_env_providers(&mut registry);
     }
+    register_fallback_env_providers(&mut registry);
 
     registry
 }
@@ -3868,5 +3897,193 @@ mod tests {
         let models = &data["openai"].models;
         assert!(models.contains_key("gpt-4"));
         assert!(!models.contains_key("whisper-1"));
+    }
+
+    fn ollama_state() -> ProviderState {
+        let mut state = provider_state("ollama");
+        state.name = "Ollama (Local)".to_string();
+        state.options.insert(
+            "baseURL".to_string(),
+            serde_json::Value::String("http://localhost:11434/v1".to_string()),
+        );
+        let mut model = provider_model("gemma4:4b");
+        model.provider_id = "ollama".to_string();
+        model.api.npm = "@ai-sdk/openai-compatible".to_string();
+        state.models.insert("gemma4:4b".to_string(), model);
+        state
+    }
+
+    #[test]
+    fn ollama_concrete_provider_uses_openai_compatible_path_without_api_key() {
+        let state = ollama_state();
+        assert_eq!(
+            provider_base_url(&state).as_deref(),
+            Some("http://localhost:11434/v1"),
+            "provider options baseURL must be reused"
+        );
+        let provider = create_concrete_provider("ollama", &state)
+            .expect("ollama must be constructible without an API key");
+        assert_eq!(
+            provider.id(),
+            "openai",
+            "ollama is registered through the OpenAI-compatible provider"
+        );
+
+        // baseURL 未設定でも既定のローカルエンドポイントで登録され、黙視されない。
+        let bare = provider_state("ollama");
+        let fallback = create_concrete_provider("ollama", &bare)
+            .expect("ollama must be constructible with the default local baseURL");
+        assert_eq!(fallback.id(), "openai");
+    }
+
+    #[test]
+    fn ollama_config_provider_is_registered_with_local_models() {
+        let config = BootstrapConfig {
+            providers: HashMap::from([(
+                "ollama".to_string(),
+                ConfigProvider {
+                    name: Some("Ollama (Local)".to_string()),
+                    npm: Some("@ai-sdk/openai-compatible".to_string()),
+                    options: Some(HashMap::from([(
+                        "baseURL".to_string(),
+                        serde_json::Value::String("http://localhost:11434/v1".to_string()),
+                    )])),
+                    models: Some(HashMap::from([(
+                        "gemma4:4b".to_string(),
+                        ConfigModel {
+                            name: Some("Gemma 4 4B (Super Fast)".to_string()),
+                            ..Default::default()
+                        },
+                    )])),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let registry = create_registry_from_bootstrap_config(&config, &HashMap::new());
+        let provider = registry
+            .get("ollama")
+            .expect("ollama config provider must appear in the registry");
+        assert_eq!(provider.name(), "Ollama (Local)");
+        assert!(
+            provider.get_model("gemma4:4b").is_some(),
+            "configured local model must be exposed by the registry"
+        );
+    }
+
+    /// OPENAI_API_KEY を一時的に設定し、ollama 設定下でも env fallback が
+    /// 欠けている provider を補うことを検証する（R4-iter10 回帰）。
+    static OPENAI_KEY_LOCK: LazyLock<std::sync::Mutex<()>> =
+        LazyLock::new(|| std::sync::Mutex::new(()));
+
+    struct OpenAiKeyGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl OpenAiKeyGuard {
+        fn with_dummy_key() -> Self {
+            let lock = OPENAI_KEY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let original = std::env::var_os("OPENAI_API_KEY");
+            std::env::set_var("OPENAI_API_KEY", "dummy-env-fallback-key");
+            Self {
+                _lock: lock,
+                original,
+            }
+        }
+    }
+
+    impl Drop for OpenAiKeyGuard {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var("OPENAI_API_KEY", value),
+                None => std::env::remove_var("OPENAI_API_KEY"),
+            }
+        }
+    }
+
+    #[test]
+    fn ollama_config_still_allows_env_fallback_for_missing_providers() {
+        let _guard = OpenAiKeyGuard::with_dummy_key();
+        let config = BootstrapConfig {
+            providers: HashMap::from([(
+                "ollama".to_string(),
+                ConfigProvider {
+                    name: Some("Ollama (Local)".to_string()),
+                    models: Some(HashMap::from([(
+                        "gemma4:4b".to_string(),
+                        ConfigModel {
+                            name: Some("Gemma 4 4B".to_string()),
+                            ..Default::default()
+                        },
+                    )])),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let registry = create_registry_from_bootstrap_config(&config, &HashMap::new());
+        assert!(
+            registry.get("ollama").is_some(),
+            "configured ollama must stay registered"
+        );
+        assert!(
+            registry
+                .list()
+                .iter()
+                .any(|provider| provider.id() == "openai"),
+            "env fallback must still register providers absent from config"
+        );
+    }
+
+    #[test]
+    fn ollama_support_keeps_anthropic_registration_unchanged() {
+        let config = BootstrapConfig {
+            providers: HashMap::from([
+                (
+                    "anthropic".to_string(),
+                    ConfigProvider {
+                        options: Some(HashMap::from([(
+                            "apiKey".to_string(),
+                            serde_json::Value::String("dummy-anthropic-key".to_string()),
+                        )])),
+                        models: Some(HashMap::from([(
+                            "claude-3-5-haiku".to_string(),
+                            ConfigModel::default(),
+                        )])),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "ollama".to_string(),
+                    ConfigProvider {
+                        npm: Some("@ai-sdk/openai-compatible".to_string()),
+                        options: Some(HashMap::from([(
+                            "baseURL".to_string(),
+                            serde_json::Value::String("http://localhost:11434/v1".to_string()),
+                        )])),
+                        models: Some(HashMap::from([(
+                            "gemma4:4b".to_string(),
+                            ConfigModel::default(),
+                        )])),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        let registry = create_registry_from_bootstrap_config(&config, &HashMap::new());
+        let anthropic = registry
+            .get("anthropic")
+            .expect("anthropic must still be registered");
+        assert_eq!(anthropic.id(), "anthropic");
+        assert!(
+            registry.get("ollama").is_some(),
+            "ollama registration must not displace existing providers"
+        );
     }
 }
