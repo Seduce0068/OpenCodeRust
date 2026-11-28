@@ -76,7 +76,7 @@ v1 `opencode/src` の subsystem (`agent`、`session`、`tool`、`permission`、
    未実装であり、2026-11-18 以降は 501 Not Implemented を返す
    (`opencode-server` の routes)。以前の `"accepted"` placeholder レスポンスは廃止。
    区別: `/experimental/generate` はハンドラが登録されているが未実装応答の 501
-   (`routes.rs:6823-6827, 6915-6916`)。未登録サブパス
+   (`routes.rs:6900, 6992-6993`)。未登録サブパス
    `/experimental/generate/{text,image,decisions}` 等は fallback
    (`routes.rs:198-205, 279`) が 404 を返す。
    どちらも実処理を提供するハンドラ実装ではない (parity ではない)。

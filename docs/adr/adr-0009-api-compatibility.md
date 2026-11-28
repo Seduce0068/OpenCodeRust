@@ -39,7 +39,7 @@ Accepted (self-reviewed). 2026-11-28 にローカルのコードと既存調査�
   109 件 (grep による実測) だが、上流の「HTTP パス 126 種」とは定義も計測対象も
   異なるため比較しない。109 件をもって parity 達成とは言えない。
 - `/experimental/generate` は `experimental_routes()` に登録されたハンドラが
-  501 を返す (`routes.rs:6823-6827, 6915-6916`、テスト `:9491-9496`)。一方、
+  501 を返す (`routes.rs:6900, 6992-6993`、テスト `:10970, 11001`)。一方、
   `/experimental/generate/{text,image,decisions}` 等のサブパスは登録が無く、
   fallback (`routes.rs:198-205, 279`) が 404 を返す。どちらも実処理を行う
   ハンドラ実装ではない。
@@ -52,7 +52,7 @@ Accepted (self-reviewed). 2026-11-28 にローカルのコードと既存調査�
 - `/api/session/...` からも session id を取り出し、既存の `/session/...` と
   同じトレース挙動を維持する。
 - 未実装エンドポイントは「登録済みハンドラの 501」と「未登録サブパスの 404」を
-  区別して記録する。501 は `experimental_not_implemented` (`routes.rs:6898-6908`)、
+  区別して記録する。501 は `experimental_not_implemented` (`routes.rs:6975-6986`)、
   404 は `not_found_fallback` (`routes.rs:198-205`) の JSON envelope による。
 - 上流との parity は達成していない。上流の path 一覧との直接照合が無い限り、
   parity 達成を主張しない。
@@ -77,7 +77,7 @@ Accepted (self-reviewed). 2026-11-28 にローカルのコードと既存調査�
   効く (テスト `routes.rs:10446-10449`)。
 - 未登録パスはリクエスト path や token 値を含まない固定 JSON の 404 を返し、
   登録済み未実装ハンドラは固定 JSON の 501 を返す
-  (`routes.rs:198-205, 6898-6908`)。
+  (`routes.rs:198-205, 6975-6986`)。
 - 上流 126 パス / 36 group ファイルの直接照合は未実施のままである。
   照合には上流 git object への access が必要 (`external_required`)。
 - 本 ADR はコード上の登録と fallback に基づく記録である。
