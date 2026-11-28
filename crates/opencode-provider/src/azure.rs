@@ -292,6 +292,53 @@ fn openai_reasoning_effort(model_id: &str, variant: Option<&str>) -> Option<&'st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Message;
+
+    // provider_integration.rs と同じく、ループバック接続がプロキシを経由しない
+    // よう process-global な NO_PROXY を直列化して書き換える。
+    static NO_PROXY_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct EnsureNoProxyGuard {
+        no_proxy: Option<String>,
+        lowercase_no_proxy: Option<String>,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    fn restore_env(key: &str, original: Option<&str>) {
+        match original {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    impl Drop for EnsureNoProxyGuard {
+        fn drop(&mut self) {
+            restore_env("NO_PROXY", self.no_proxy.as_deref());
+            restore_env("no_proxy", self.lowercase_no_proxy.as_deref());
+        }
+    }
+
+    async fn ensure_no_proxy() -> EnsureNoProxyGuard {
+        const LOOPBACK: &str = "127.0.0.1,localhost";
+        let lock = NO_PROXY_ENV_LOCK.lock().await;
+        let no_proxy = std::env::var("NO_PROXY").ok();
+        let lowercase_no_proxy = std::env::var("no_proxy").ok();
+        for (key, original) in [
+            ("NO_PROXY", no_proxy.as_deref()),
+            ("no_proxy", lowercase_no_proxy.as_deref()),
+        ] {
+            let value = match original {
+                Some(original) if !original.trim().is_empty() => format!("{original},{LOOPBACK}"),
+                _ => LOOPBACK.to_string(),
+            };
+            std::env::set_var(key, value);
+        }
+        EnsureNoProxyGuard {
+            no_proxy,
+            lowercase_no_proxy,
+            _lock: lock,
+        }
+    }
 
     #[test]
     fn sse_line_buffer_reassembles_split_multibyte_and_multiple_lines() {
@@ -476,6 +523,168 @@ mod tests {
             provider.build_url("gpt-4o", false),
             "https://dummy-endpoint.invalid/openai/deployments/my-deployment/chat/completions\
              ?api-version=2024-10-01-preview"
+        );
+    }
+
+    /// 1 接続だけを処理するループバック HTTP モックを起動する。
+    /// 外部送信は行わず、書き込みの間隔を空けて別 TCP チャンクとして届ける。
+    /// bind 失敗時に graceful skip すると false green になるため明示失敗させる。
+    async fn spawn_azure_sse_mock(writes: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback TCP bind must succeed; skipping would hide a false green");
+        let addr = listener
+            .local_addr()
+            .expect("loopback address must be available");
+        let content_length: usize = writes.iter().map(Vec::len).sum();
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+        );
+
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .expect("mock server should accept the provider connection");
+            let mut request_bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !request_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = socket
+                    .read(&mut chunk)
+                    .await
+                    .expect("mock server should read the provider request");
+                assert!(read > 0, "リクエストが読み取れない");
+                request_bytes.extend_from_slice(&chunk[..read]);
+            }
+            let request = String::from_utf8_lossy(&request_bytes);
+            assert!(
+                request.contains("dummy-azure-key-for-tests"),
+                "ダミーの api-key ヘッダがループバック先へ届くこと"
+            );
+            socket
+                .write_all(headers.as_bytes())
+                .await
+                .expect("mock server should write response headers");
+            for (index, payload) in writes.into_iter().enumerate() {
+                if index > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                socket
+                    .write_all(&payload)
+                    .await
+                    .expect("mock server should write response body chunk");
+                socket
+                    .flush()
+                    .await
+                    .expect("mock server should flush the chunk");
+            }
+        });
+
+        (format!("http://{addr}"), handle)
+    }
+
+    /// bytes_stream → try_unfold → Event の実経路をループバック経由で進める。
+    async fn collect_azure_stream_events(base_url: &str) -> Vec<StreamEvent> {
+        let provider = AzureProvider::new("dummy-azure-key-for-tests", base_url);
+        let request = ChatRequest::new("gpt-4o", vec![Message::user("hi")]).with_stream(true);
+        let mut stream = provider
+            .chat_stream(request)
+            .await
+            .expect("chat_stream should succeed against the loopback mock");
+
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("stream event should not be an error"));
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn azure_stream_reassembles_data_line_split_across_writes() {
+        let _no_proxy = ensure_no_proxy().await;
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\
+                    data: [DONE]\n";
+        let marker = "\"content\":\"hel";
+        let split_at = body
+            .find(marker)
+            .expect("fixture must contain the split marker")
+            + marker.len();
+        let (first, second) = body.as_bytes().split_at(split_at);
+        assert!(first.ends_with(marker.as_bytes()));
+        assert!(second.starts_with(b"lo\"}}"));
+
+        let (base_url, server) = spawn_azure_sse_mock(vec![first.to_vec(), second.to_vec()]).await;
+        let events = collect_azure_stream_events(&base_url).await;
+        server.await.expect("mock server task should not panic");
+
+        assert!(
+            events.iter().any(
+                |event| matches!(event, StreamEvent::TextDelta(delta) if delta.as_str() == "hello")
+            ),
+            "行の途中で分断されたデータ行は結合される必要がある: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Done)),
+            "終端の [DONE] が Event になる必要がある: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn azure_stream_preserves_multibyte_text_split_across_writes() {
+        let _no_proxy = ensure_no_proxy().await;
+        let text = "こんにちは";
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}}}}]}}\n\
+             data: [DONE]\n"
+        );
+        // "こ" (E3 81 93) の 1 バイト目直後で分断する。
+        let split_at = body.find(text).expect("fixture must contain text") + 1;
+        assert!(!body.is_char_boundary(split_at));
+        let (first, second) = body.as_bytes().split_at(split_at);
+
+        let (base_url, server) = spawn_azure_sse_mock(vec![first.to_vec(), second.to_vec()]).await;
+        let events = collect_azure_stream_events(&base_url).await;
+        server.await.expect("mock server task should not panic");
+
+        assert!(
+            events.iter().any(
+                |event| matches!(event, StreamEvent::TextDelta(delta) if delta.as_str() == text)
+            ),
+            "マルチバイト文字が U+FFFD に置換されてはならない: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Done)),
+            "終端の [DONE] が Event になる必要がある: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn azure_stream_flushes_trailing_data_line_without_newline() {
+        let _no_proxy = ensure_no_proxy().await;
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\
+                    data: [DONE]";
+        assert!(!body.ends_with('\n'));
+        let split_at = body
+            .find("data: [DONE]")
+            .expect("fixture must contain the trailing line");
+        let (first, second) = body.as_bytes().split_at(split_at);
+
+        let (base_url, server) = spawn_azure_sse_mock(vec![first.to_vec(), second.to_vec()]).await;
+        let events = collect_azure_stream_events(&base_url).await;
+        server.await.expect("mock server task should not panic");
+
+        assert!(
+            events.iter().any(
+                |event| matches!(event, StreamEvent::TextDelta(delta) if delta.as_str() == "hi")
+            ),
+            "改行のある行は通常どおり Event になる: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Done)),
+            "改行のない終端データ行は flush で Done になる必要がある: {events:?}"
         );
     }
 }
