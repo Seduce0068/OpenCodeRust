@@ -487,19 +487,23 @@ mod tests {
         );
     }
 
+    // `/bin/true` / `/bin/false` は stdin を読まず即終了するため、書き込み側が
+    // Broken pipe になる競合がフレークを起こす。stdin を確実に消費する
+    // コマンドへ置き換え、成功／非ゼロ終了の分岐だけを検証する。
     #[cfg(unix)]
     #[test]
     fn write_with_command_success_path_is_unchanged() {
-        write_with_command("/bin/true", &[], "hello").unwrap();
+        write_with_command("/bin/sh", &["-c", "cat >/dev/null"], "hello").unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn write_with_command_nonzero_status_message_is_unchanged() {
-        let err = write_with_command("/bin/false", &[], "hello").unwrap_err();
+        let err =
+            write_with_command("/bin/sh", &["-c", "cat >/dev/null; exit 1"], "hello").unwrap_err();
         let rendered = format!("{err:#}");
         assert!(
-            rendered.contains("clipboard write command `/bin/false` failed with status"),
+            rendered.contains("clipboard write command `/bin/sh` failed with status"),
             "nonzero-status message changed, got: {rendered}"
         );
     }
