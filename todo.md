@@ -98,14 +98,17 @@ status: current
   - 2026-11-28 対応済み: 3 状態すべてで固定 event/status/error_kind の warn
     を発行。BatchResult 形状は不変（wire を変えない方針）。
   - 検証: `cargo test -p opencode-tool batch`（9 passed, exit 0）
-- [ ] **generate の OpenAPI spec が 501 ルートを 200 として advertise する**
-  — `cli/main.rs:4825-4857` / R1-AR / confirmed
-  - CLI 側ハードコードが server 実ルートと drift。`x-not-implemented` 付与
-    またはルート定義からの導出と回帰テストを追加する。
-- [ ] **opencode.jsonc の ollama provider が黙って無視される**
-  — `opencode.jsonc:16, 23` / `bootstrap.rs:2309, 2720` / R1-CF / confirmed
-  - concrete provider 一覧に ollama が無く debug ログのみ。openai-compatible
-    として登録するか未対応 provider を warn で可視化する。
+- [x] **generate の OpenAPI spec が 501 ルートを 200 として advertise する**
+  — `cli/main.rs:4833-5006` / R1-AR / confirmed
+  - 2026-11-28 対応済み: 9 件の 501 operation に `x-not-implemented: true` を
+    付与。既存 operationId / responses / x-codeSamples は不変。
+  - 検証: `cargo test -p opencode-cli generate_spec`（2 passed, exit 0）
+- [x] **opencode.jsonc の ollama provider が黙って無視される**
+  — `bootstrap.rs:2333-2346` / R1-CF / confirmed
+  - 2026-11-28 対応済み: Ollama の /v1 を OpenAI-compatible 経路で登録。
+    baseURL は既存ヘルパで解決し未設定时は localhost:11434/v1。api key 無し
+    でもダミー固定値で登録し、他 provider の登録は不変。
+  - 検証: `cargo test -p opencode-provider ollama`（3 passed, exit 0）
 - [x] **ADR-0008 のカバレッジ表が古いスナップショットのまま**
   — `adr-0008:108-176` / `docs/README.md:34-35` / R5-DC / confirmed
   - 2026-11-28 対応済み: 表を当時スナップショットと明記し計測日/コマンドを
@@ -120,10 +123,11 @@ status: current
   — `components/dialogs/help.rs:49-73` / R5-UX / confirmed
   - スクロール状態が無く 80x24 前提。動的高さまたは PgUp/PgDn と
     80x20 の回帰テストを追加する。
-- [ ] **USER_GUIDE と CLI リファレンスが現行フラグ/検証手順と乖離**
-  — `USER_GUIDE.md:80, 288` / `docs/opencode-cli.md:21, 58` / R5-VU / confirmed
-  - `config --check` の記載追加、`run` オプション一覧の更新、
-    crate ドキュメントの検証手順を README ゲートへのリンクに統一する。
+- [x] **USER_GUIDE と CLI リファレンスが現行フラグ/検証手順と乖離**
+  — `USER_GUIDE.md:81, 275-284` / `docs/opencode-cli.md:26, 54-89` / R5-VU / confirmed
+  - 2026-11-28 対応済み: `config --check` と警告継続挙動を追加、オプション
+    一覧を docs/opencode-cli.md へ集約し現行 --help に更新。OKF 準拠も修正。
+  - 検証: markdownlint 0 issues / OKF validator all passed。
 
 ### 優先度: 低（swarm review+discovery 2026-11-28）
 
@@ -1176,6 +1180,15 @@ status: current
 
 ## メモ
 
+- 2026-11-28 swarm-coding イテレーション10: R2 3件 → R4 1件 → R5 親が
+  Runtime Proof で4指摘を修正 → R6 検証。採用: env fallback を未登録 provider
+  のみへ限定（ollama 設定下でも他 provider を補う）、501 テスト名を自己整合性へ
+  変更、USER_GUIDE のリンクと OKF 時刻を改訂、docs/opencode-cli.md の
+  YAML description を引用符で囲みパース失敗を解消。
+  基本採用: ollama の OpenAI-compatible 登録、generate spec の 501 フラグ、
+  USER_GUIDE / CLI リファレンスの現状整合。tracing 捕捉テスト
+  `sync_failure_warn_is_fixed_without_error_value_or_path` が並列実行で1回だけ
+  red になるフレークを観測（単独・全体再実行は green、既知の subscriber 競合）。
 - 2026-11-28 テスト信頼性: TUI clipboard の `write_with_command` テストが
   `/bin/true` / `/bin/false` の即終了で Broken pipe フレークを起こしていた。
   stdin を消費する `/bin/sh -c 'cat >/dev/null'` 系へ変更し、2 回連続
