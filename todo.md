@@ -60,10 +60,13 @@ status: current
   - 2026-11-28 対応済み: `redacted_log_message`（sanitize → redact → 再 sanitize）
     を適用し 4096 制限と extra 構造化を維持。ダミー トークン非露出の回帰追加。
   - 検証: `cargo test -p opencode-server log_observability_tests`（6 passed, exit 0）
-- [ ] **PATCH /config の永続化失敗が 200 成功として返る**
-  — `routes.rs:4825-4829` / R4-DR / confirmed
-  - warn のみで継続し、再起動後に PATCH 内容が黙って失われる。
-    `persisted: false` または 5xx を返し README にも注記する。
+- [x] **PATCH /config の永続化失敗が 200 成功として返る**
+  — `routes.rs:4819-4904` / `README.md:171-179` / R4-DR / confirmed
+  - 2026-11-28 対応済み: 失敗時のみ `persisted: false` を返し、成功時形状は
+    不変。warn は固定エラー種別のみ（生エラー・パス・値なし）。README に
+    再起動時に失われる旨を追記。
+  - 検証: `cargo test -p opencode-server config_patch_runtime_tests`
+    （13 passed, exit 0）
 - [x] **機微キーの複数語値が redaction budget=1 で漏れる**
   — `error.rs:86-134` / R2-ER / confirmed
   - 2026-11-28 対応済み: 語数上限を撤廃し、既知ログフィールド境界か末尾の
@@ -80,18 +83,21 @@ status: current
   - 2026-11-28 対応済み: `read_bounded_text` が metadata.len() と
     `Read::take(MAX+1)` の二重ガードで 8 MiB を遵守。超過は固定 BadRequest。
   - 検証: `oversize_file_returns_fixed_bad_request_for_read_and_find`（exit 0）
-- [ ] **MCP 削除/接続の生エラーが tracing と API ログへ流出**
-  — `mcp_oauth.rs:443, 483, 537, 544` / R4-OB / confirmed
-  - 同ファイル 358-363 の固定文言方針と不一致。URL/パス/認証情報をマスクする。
+- [x] **MCP 削除/接続の生エラーが tracing と API ログへ流出**
+  — `mcp_oauth.rs:153-161, 470-620` / R4-OB / confirmed
+  - 2026-11-28 対応済み: 共有ヘルパを固定文言化し、`log_event` にも
+    マスク済み固定値のみを渡す。API の `error` フィールド契約は不変。
+  - 検証: `cargo test -p opencode-server mcp_oauth`（40 passed, exit 0）
 - [x] **git diff 失敗が空の差分として握り潰される**
   — `snapshot.rs:148-246` / `summary.rs:167-184` / R2-ER / confirmed
   - 2026-11-28 対応済み: git 失敗を固定文言 `snapshot diff failed` の Err へ
     伝播し、summary 側は `snapshot_diff_failed` の固定 warn。空差分は warn なし。
   - 検証: snapshot 13件・compute_diff 2件（exit 0）
-- [ ] **batch 実行の `do_update_part` 失敗が完全に無視される**
-  — `batch.rs:149-165, 177-197` / R2-ER / likely
-  - `let _ =` で状態更新を捨てる。UI が running のまま残り原因も追えない。
-    warn または BatchResult への反映とコールバック失敗テストを追加する。
+- [x] **batch 実行の `do_update_part` 失敗が完全に無視される**
+  — `batch.rs:45-74, 187-287` / R2-ER / likely
+  - 2026-11-28 対応済み: 3 状態すべてで固定 event/status/error_kind の warn
+    を発行。BatchResult 形状は不変（wire を変えない方針）。
+  - 検証: `cargo test -p opencode-tool batch`（9 passed, exit 0）
 - [ ] **generate の OpenAPI spec が 501 ルートを 200 として advertise する**
   — `cli/main.rs:4825-4857` / R1-AR / confirmed
   - CLI 側ハードコードが server 実ルートと drift。`x-not-implemented` 付与
@@ -1170,6 +1176,14 @@ status: current
 
 ## メモ
 
+- 2026-11-28 テスト信頼性: TUI clipboard の `write_with_command` テストが
+  `/bin/true` / `/bin/false` の即終了で Broken pipe フレークを起こしていた。
+  stdin を消費する `/bin/sh -c 'cat >/dev/null'` 系へ変更し、2 回連続
+  `cargo test -p opencode-tui`（995 passed）で green を確認。
+- 2026-11-28 swarm-coding イテレーション9: R2 3件 → R4 1件 → R5 親が
+  Runtime Proof で batch テストの未 import を修正 → R6 検証。採用: PATCH
+  永続化失敗の `persisted: false`、MCP ログの固定文言化、batch 状態更新失敗
+  の固定 warn。README にも再起動時の永続化失敗の影響を追記。
 - 2026-11-28 swarm-coding イテレーション8: R2 3件 → R4 1件 → R5 親が
   Runtime Proof で clippy の too_many_arguments を理由付き allow で解消し、
   symlink ファイルの検索扱いと ADR-0008 の合計値も修正 → R6 検証。

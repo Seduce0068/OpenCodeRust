@@ -172,6 +172,9 @@ Runtime changes through `PATCH /config` take effect immediately for most keys.
 `logLevel` / `log_level` and `server.*` bind keys are read only at startup and
 require a restart, as do the environment variables listed in
 [Logging](#logging).
+If persistence to disk fails, the response includes `persisted: false`; the
+in-memory change still applies until restart but will be lost on the next start.
+Successful responses keep the existing shape without a `persisted` key.
 
 ### Invalid or problematic configuration
 
