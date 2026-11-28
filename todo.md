@@ -21,6 +21,118 @@ status: current
 
 ## 未着手
 
+### 優先度: 高（swarm review+discovery 2026-11-28）
+
+- [ ] **Anthropic SSE モックの bind 失敗が graceful skip で green になる**
+  — `provider_integration.rs:245-250, 344-348` / R5-TS / high / confirmed
+  - `spawn_anthropic_sse_mock` が None を返すと呼び出し側が `return` するため
+    bind 不可環境で回帰テストが何も検証せず成功する。明示失敗へ変更する。
+- [ ] **破損した session_input.metadata 1 行でサーバ起動が失敗する**
+  — `repository.rs:1171` / `server.rs:2566` / R2-ER / high / confirmed
+  - `list_pending_all()` の CorruptData が `resume_queued_prompts` の `?` で
+    伝播し、ルーター構築前に起動中止。tolerant 経路を追加し、通常 API の
+    fail-loud は維持する。
+- [ ] **ユーザー向け案内が存在しない `opencode` コマンドを指示する**
+  — `cli/main.rs:3792, 5246, 5285, 5331` / R5-VU / high / confirmed
+  - 実行バイナリは `opencoderust`。認証・アップグレードの回復手順がそのまま
+    失敗する。定数化したバイナリ名へ統一し回帰テストを追加する。
+- [ ] **`Config.keybinds` が TUI へ配線されず再割当できない**
+  — `keybind.rs:147, 156` / `app_context.rs:145` / `schema.rs:151`
+  / R5-UX / high / confirmed
+  - `KeybindRegistry::new()` がデフォルト固定で config を読まない。
+    Ctrl+S 等を占有する端末や代替キーが必要な利用者が詰まる。
+
+### 優先度: 中（swarm review+discovery 2026-11-28）
+
+- [ ] **HTTP/TUI 経路の LSP ツールが placeholder を返す**
+  — `server/Cargo.toml:21` / `cli/Cargo.toml:25` / `lsp_tool.rs:160` / R1-AR / confirmed
+  - server が `opencode-tool` を `features=["lsp"]` なしで依存。CLI のみ有効。
+    feature を揃えるか未配線経路ではツール登録を止め、経路差を明記する。
+- [ ] **`/log` の `message` に機微情報マスクが未適用**
+  — `routes.rs:7363-7379` / R4-OB / confirmed
+  - `extra` はマスク済みだが `message` は制御文字除去のみ。`token=...` 等が
+    ログへ永続化される。`redact_sensitive_detail()` 相当を適用する。
+- [ ] **PATCH /config の永続化失敗が 200 成功として返る**
+  — `routes.rs:4825-4829` / R4-DR / confirmed
+  - warn のみで継続し、再起動後に PATCH 内容が黙って失われる。
+    `persisted: false` または 5xx を返し README にも注記する。
+- [ ] **機微キーの複数語値が redaction budget=1 で漏れる**
+  — `error.rs:60-89, 198-205` / R2-ER / confirmed
+  - 2 語目で `redact_next` が false になり後続語が残る。コメント通りの
+    「新しいキーまで伏せる」実装と複数語テストを追加する。
+- [ ] **find_text/find_files の再帰が symlink 循環で無限再帰する**
+  — `routes.rs:5806-5815, 5907-5915` / R3-IV / confirmed
+  - `is_within_root` は canonicalize 後の starts_with のみで visited/深度上限が
+    無い。`file_type()` で symlink をスキップするか循環検出を入れる。
+- [ ] **`/file/read` と `/find/text` がファイル全体を無制限に読み込む**
+  — `routes.rs:5677-5678, 5786` / R3-IV / confirmed
+  - サイズ上限が無く巨大/スパースファイルでメモリ枯渇しうる。metadata.len()
+    で上限を設け、find_text はストリーム＋行長制限へ変更する。
+- [ ] **MCP 削除/接続の生エラーが tracing と API ログへ流出**
+  — `mcp_oauth.rs:443, 483, 537, 544` / R4-OB / confirmed
+  - 同ファイル 358-363 の固定文言方針と不一致。URL/パス/認証情報をマスクする。
+- [ ] **git diff 失敗が空の差分として握り潰される**
+  — `snapshot.rs:168-198, 227-257` / `summary.rs:166-184` / R2-ER / confirmed
+  - `if let Ok(output)` が Err を零変更として扱い warn も出ない。失敗を伝播
+    または区別可能な戻り値にし、両経路のテストを追加する。
+- [ ] **batch 実行の `do_update_part` 失敗が完全に無視される**
+  — `batch.rs:149-165, 177-197` / R2-ER / likely
+  - `let _ =` で状態更新を捨てる。UI が running のまま残り原因も追えない。
+    warn または BatchResult への反映とコールバック失敗テストを追加する。
+- [ ] **generate の OpenAPI spec が 501 ルートを 200 として advertise する**
+  — `cli/main.rs:4825-4857` / R1-AR / confirmed
+  - CLI 側ハードコードが server 実ルートと drift。`x-not-implemented` 付与
+    またはルート定義からの導出と回帰テストを追加する。
+- [ ] **opencode.jsonc の ollama provider が黙って無視される**
+  — `opencode.jsonc:16, 23` / `bootstrap.rs:2309, 2720` / R1-CF / confirmed
+  - concrete provider 一覧に ollama が無く debug ログのみ。openai-compatible
+    として登録するか未対応 provider を warn で可視化する。
+- [ ] **ADR-0008 のカバレッジ表が古いスナップショットのまま**
+  — `adr-0008:110-143` / `security-audit.md:140-153` / R5-DC / confirmed
+  - 削除済み `opencode-pty` の行、合計 46.68% と本文 49.19% の乖離、
+    テスト件数 591/899/900/3495 の混在、lift 比較の根拠を整理する。
+- [ ] **共有 CI ワークフローが可変タグ @v1 で参照されている**
+  — `ci.yml:30` / `README.md:351` / R1-CF + R4-CI / likely
+  - フルコミット SHA 固定＋Renovate 更新運用へ切り替えるか、タグ追従を
+    ADR に明示する（同一根拠の二重指摘を統合）。
+- [ ] **Help ダイアログが固定 74x22 で小さい端末で末尾が切れる**
+  — `components/dialogs/help.rs:49-73` / R5-UX / confirmed
+  - スクロール状態が無く 80x24 前提。動的高さまたは PgUp/PgDn と
+    80x20 の回帰テストを追加する。
+- [ ] **USER_GUIDE と CLI リファレンスが現行フラグ/検証手順と乖離**
+  — `USER_GUIDE.md:80, 288` / `docs/opencode-cli.md:21, 58` / R5-VU / confirmed
+  - `config --check` の記載追加、`run` オプション一覧の更新、
+    crate ドキュメントの検証手順を README ゲートへのリンクに統一する。
+
+### 優先度: 低（swarm review+discovery 2026-11-28）
+
+- [ ] **stats の cost persistence 未実装（常に Cost unavailable）**
+  — `cli/main.rs:4345, 8984` / `README.md:108` / R1-AR / confirmed
+  - 実コスト永続化を実装するか README / CLI about を tokens-only に修正する。
+- [ ] **`formatter: true` が untagged で Disabled(true) に解釈される**
+  — `opencode.jsonc:150` / `schema.rs:1734-1737` / R1-CF / likely
+  - 有効化のつもりが無効化になる。bool を Enabled(空 map) へ変換するか
+    `{ disabled: bool }` 形式へ統一し `config --check` で警告する。
+- [ ] **PTY 生成 API がクライアント指定 env を無検証で注入する**
+  — `routes.rs:6154-6167` / `pty.rs:169-172` / R3-AU / likely
+  - `LD_PRELOAD` / `PATH` 等の上書きを許す。env allowlist と command 承認を検討。
+- [ ] **worktree API が target_path / branch の正規化を行わない**
+  — `routes.rs:7067-7094` / `worktree.rs:156-212` / R3-IV / likely
+  - 絶対パス・`../`・先頭 `-` を拒否し、git ref format で検証する。
+- [ ] **境界値/DB 整合の unprotected 経路を一括対応**
+  — `compaction.rs:111-127` / `truncation.rs:112-117`
+  / `repository.rs:142-146, 761-781` / R2-BV/DI / likely
+  - TokenUsage の unchecked 加算、cleanup 日時アンダーフロー、負タイムスタンプの
+    u64 ラップ、(speculative) `replace_for_session` の検証がトランザクション外。
+    各々 saturating/checked と同一トランザクション化、境界テストを追加する。
+- [ ] **表示の旧ブランド `--version` 不在と Toast 色_only 表現**
+  — `cli/main.rs:1205, 1207` / `components/toast.rs:29-123` / R5-UX / confirmed
+  - `OpenCode` 表記を `OpenCodeRust` へ統一し `#[command(version)]` を検討。
+    Toast は重要度をテキスト接頭辞でも示し、自動消去を緩和する。
+- [ ] **security-audit runbook の残作業が現行 audit 設定と矛盾**
+  — `security-audit.md:157-159` / `.cargo/audit.toml` / R4-DR / confirmed
+  - ignore=[] の現状へ更新し、過去判断は日付付き triage 記録として残す。
+
 ### 優先度: 高
 
 - [ ] **[H-01]** 秘密情報の平文保存（GitHub PAT）
@@ -1043,6 +1155,15 @@ status: current
 
 ## メモ
 
+- 2026-11-28 swarm review+discovery（6観点・R6 集約）: 47 件の指摘を重複
+  排除のうえ 高4 / 中15 / 低7 を `## 未着手` へ追記。却下・保留:
+  CI @v1 と ADR-0008 文書群は同一根拠を統合。ワイルドカード bind 時の
+  state URL（`server.rs:2513-2522`、likely）、google/openrouter の env
+  fallback（speculative）、compaction の 3 書き込み非アトミック
+  (`compaction.rs:488-491, 581-614`、likely)、git status の UTF-8 バイト
+  スライス (`routes.rs:5706-5711`、likely)、summary.rs:437 の update_message
+  握り潰し (likely)、カバレッジ計測コマンドの固定化 (likely) は設計判断
+  または追加計測が必要なため候補として残す。
 - 2026-11-28 swarm-coding イテレーション2: R2 3件 → R4 2件 → R5 親が Runtime Proof
   で採用指摘を修正 → R6 検証。採用: resource 永続化順序、restore のロック内再確認、
   書式制御文字キーのマスク回避、秘密キー配下 object/array の再帰マスク、extra の
