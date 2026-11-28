@@ -4085,7 +4085,9 @@ pub(crate) async fn resume_queued_prompts(state: Arc<ServerState>) -> anyhow::Re
         return Ok(());
     };
     let mut session_ids = std::collections::HashSet::new();
-    for input in input_repo.list_pending_all().await? {
+    // 起動時は 1 行の破損 metadata でサーバ全体を止めないため、warn を出しつつ
+    // 破損行を terminal 化する tolerant 版を使う（通常 API の fail-loud は不変）。
+    for input in input_repo.list_pending_all_tolerant().await? {
         session_ids.insert(input.session_id);
     }
     for session_id in session_ids {
@@ -7284,6 +7286,19 @@ fn sanitize_log_field(value: &str, max_chars: usize) -> String {
         .collect()
 }
 
+/// `/log` の `message` を tracing へ渡す前に正規化する。
+///
+/// 制御文字除去・文字数制限（[`sanitize_log_field`]）を先に適用したうえで、
+/// 内部エラー詳細と同じ `redact_sensitive_detail` でトークン値やパスを伏せる。
+/// redact は語全体を `<redacted>` に置換して文字数が伸びる場合があるため、
+/// 最後にもう一度上限を適用し、マスク済みの内容で `max_chars` を確実に守る。
+fn redacted_log_message(value: &str, max_chars: usize) -> String {
+    sanitize_log_field(
+        &crate::error::redact_sensitive_detail(&sanitize_log_field(value, max_chars)),
+        max_chars,
+    )
+}
+
 /// `/log` の `extra` に記録する文字列の合計上限（旧実装の平坦化文字列と同値）。
 const LOG_EXTRA_MAX_CHARS: usize = 4096;
 
@@ -7362,7 +7377,7 @@ fn sanitized_log_extra(extra: &HashMap<String, serde_json::Value>) -> serde_json
 
 async fn write_log(JsonBody(req): JsonBody<WriteLogRequest>) -> Result<Json<bool>> {
     let service = sanitize_log_field(&req.service, 64);
-    let message = sanitize_log_field(&req.message, 4096);
+    let message = redacted_log_message(&req.message, 4096);
     if service.is_empty() || message.is_empty() {
         return Err(ApiError::BadRequest(
             "service and message must not be empty".to_string(),
@@ -8900,6 +8915,58 @@ mod log_observability_tests {
         for forbidden in ["dummy-log-secret", "dummy-env-secret", "extra=\""] {
             assert!(!text.contains(forbidden), "log leaked {forbidden}: {text}");
         }
+    }
+
+    /// `message` に含まれるダミー秘密値が tracing ログへ出ないことを固定する。
+    #[tokio::test]
+    async fn write_log_message_masks_sensitive_detail() {
+        let request = WriteLogRequest {
+            service: "dummy-service".to_owned(),
+            level: "info".to_owned(),
+            message: "request completed with token=dummy-message-secret".to_owned(),
+            extra: None,
+        };
+        let buffer = LogBuffer::default();
+        let _guard = tracing::subscriber::set_default(CaptureSubscriber(buffer.clone()));
+        assert!(write_log(JsonBody(request)).await.is_ok());
+
+        let text = buffer.text();
+        assert!(text.contains("dummy-service"), "service must stay: {text}");
+        assert!(
+            text.contains("<redacted>"),
+            "token value must be masked: {text}"
+        );
+        assert!(
+            text.contains("request completed with"),
+            "non-secret text must stay: {text}"
+        );
+        assert!(
+            !text.contains("dummy-message-secret"),
+            "log leaked message token: {text}"
+        );
+    }
+
+    #[test]
+    fn redacted_log_message_masks_secrets_and_keeps_bounds() {
+        let masked =
+            redacted_log_message("request completed with token=dummy-message-secret", 4096);
+        assert!(
+            masked.contains("<redacted>"),
+            "token must be masked: {masked}"
+        );
+        assert!(!masked.contains("dummy-message-secret"));
+        assert!(masked.starts_with("request completed with"));
+
+        // redact で文字数が伸びても 4096 制限を超えないこと。
+        let long = "token=x ".repeat(1000);
+        let capped = redacted_log_message(&long, 4096);
+        assert!(capped.chars().count() <= 4096);
+        assert!(!capped.contains("token=x"));
+
+        // 制御文字除去も従来どおり維持されること。
+        let cleaned = redacted_log_message("token=dummy-message-secret\nnext", 4096);
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains("dummy-message-secret"));
     }
 
     #[test]
@@ -11610,6 +11677,76 @@ mod queued_retry_tests {
         assert!(
             pending.iter().any(|item| item.id == input.id),
             "in-limit retry must not terminalize the queued prompt"
+        );
+    }
+
+    /// 起動時 resume: 破損 metadata 行が 1 行あっても起動処理は成功し、
+    /// 同じセッションの正常キューが再開されて pending から外れることを固定する。
+    #[tokio::test]
+    async fn resume_queued_prompts_tolerates_one_corrupt_row() {
+        let db = opencode_storage::Database::in_memory()
+            .await
+            .expect("in-memory database initializes");
+        let repo = opencode_storage::InputRepository::new(db.pool().clone());
+        let session_id = store_session(&db).await;
+
+        // 破損行と正常行を同じセッションに混在させる（FK 制約を満たす）。
+        repo.enqueue_with_raw_metadata(&session_id, "bad prompt", "not-json")
+            .await
+            .expect("corrupt row seeded");
+        let metadata = serde_json::to_value(QueuedPromptRequest {
+            model: ProviderModel {
+                provider_id: "dummy-provider".to_owned(),
+                model_id: "dummy-model".to_owned(),
+            },
+            agent: None,
+            variant: None,
+        })
+        .expect("queued request serializes");
+        let healthy = repo
+            .enqueue(
+                &session_id,
+                "healthy prompt",
+                Some("queue"),
+                Some(&metadata),
+            )
+            .await
+            .expect("healthy input enqueued");
+
+        let mut base = ServerState::new();
+        base.set_input_repo_for_test(repo.clone());
+        let state = Arc::new(base);
+
+        // 破損行があっても resume 自体は成功する（サーバ起動が止まらない）。
+        resume_queued_prompts(state.clone())
+            .await
+            .expect("startup resume must tolerate one corrupt row");
+
+        // 正常キューは再開され、pending から外れる（provider 未設定なら failed 化）。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let pending = repo
+                .list_pending(&session_id)
+                .await
+                .expect("corrupt row must not block the normal queue");
+            if !pending.iter().any(|item| item.id == healthy.id) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "healthy queued prompt was not resumed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 破損行は failed へ終端化され、再起動時の resume 対象から外れる。
+        let all = repo
+            .list_pending_all()
+            .await
+            .expect("strict list works after terminalization");
+        assert!(
+            all.iter().all(|item| item.id != "corrupt-input"),
+            "corrupt row must be terminalized"
         );
     }
 }
