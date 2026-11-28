@@ -140,6 +140,13 @@ pub struct AuthEntry {
     /// Discovered token endpoint; persisted so a restart keeps working.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_url: Option<String>,
+    /// RFC 8707 resource indicator discovered for this server.
+    ///
+    /// `#[serde(default)]` keeps entries written before this field existed
+    /// readable, and `None` is omitted on write so the on-disk format stays
+    /// unchanged for servers without a resource indicator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 /// Resolve the path to the auth JSON file.
 fn auth_file_path() -> PathBuf {
@@ -476,6 +483,22 @@ pub async fn update_endpoints(
         .map_err(std::io::Error::from)
 }
 
+/// Store the RFC 8707 resource indicator for an entry, propagating failures.
+///
+/// `None` clears a previously stored indicator. Discovery code only ever
+/// passes `Some`, so a later discovery without the field cannot erase an
+/// already known resource.
+pub async fn try_update_resource(
+    mcp_name: &str,
+    resource: Option<String>,
+    server_url: Option<&str>,
+) -> Result<(), AuthStoreError> {
+    let _guard = write_lock().lock().await;
+    let mut entry = try_get(mcp_name).await?.unwrap_or_default();
+    entry.resource = resource;
+    set_unlocked(mcp_name, entry, server_url).await
+}
+
 /// Update only the client info portion of an entry, propagating failures.
 pub async fn try_update_client_info(
     mcp_name: &str,
@@ -617,6 +640,7 @@ mod tests {
             server_url: None,
             auth_url: None,
             token_url: None,
+            resource: None,
         }
     }
 
@@ -656,6 +680,27 @@ mod tests {
             scope: None,
         };
         assert_eq!(is_token_expired(&entry(Some(tokens))), Some(false));
+    }
+
+    /// 回帰ガード: 旧 JSON（resource フィールド非保持）が後方互換で読めること。
+    #[test]
+    fn legacy_entry_without_resource_deserializes() {
+        let json = r#"{
+            "tokens": {"access_token": "dummy-access"},
+            "server_url": "https://example.invalid",
+            "auth_url": "https://example.invalid/authorize",
+            "token_url": "https://example.invalid/token"
+        }"#;
+        let loaded: AuthEntry = serde_json::from_str(json).expect("legacy entry must deserialize");
+        assert_eq!(loaded.resource, None);
+        assert_eq!(
+            loaded.tokens.as_ref().expect("tokens").access_token,
+            "dummy-access"
+        );
+
+        // None の resource は再シリアライズしても出現しない（形式互換）。
+        let round_trip = serde_json::to_value(&loaded).expect("serialize entry");
+        assert!(round_trip.get("resource").is_none());
     }
 
     // --- Secure auth-store regression tests --------------------------------
@@ -950,6 +995,28 @@ mod tests {
         );
     }
 
+    /// 回帰ガード: resource が永続化され、再読み込みで復元されること。
+    async fn scenario_resource_persists_across_reload() {
+        let tmp = TempAuthFile::new("resource");
+        tmp.activate();
+        try_update_resource(
+            "server",
+            Some("https://mcp.example.invalid/mcp".to_owned()),
+            Some("https://example.invalid"),
+        )
+        .await
+        .expect("store resource");
+
+        let reloaded = try_get_for_url("server", "https://example.invalid")
+            .await
+            .expect("read must succeed")
+            .expect("entry must exist");
+        assert_eq!(
+            reloaded.resource.as_deref(),
+            Some("https://mcp.example.invalid/mcp")
+        );
+    }
+
     /// 回帰ガード: 2 並行 `try_set` が互いの変更を失わず、両キーが disk に残ること。
     ///
     /// 旧実装は `read_all() → insert() → write_all()` をロック無しで行うため、
@@ -1014,6 +1081,7 @@ mod tests {
         #[cfg(unix)]
         scenario_io_failure_fails_loud().await;
         scenario_try_api_preserves_valid_store().await;
+        scenario_resource_persists_across_reload().await;
         scenario_concurrent_try_set_keeps_both_keys().await;
     }
 }

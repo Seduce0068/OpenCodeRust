@@ -305,17 +305,55 @@ impl McpOAuthManager {
         Ok(expired)
     }
 
-    /// Records the RFC 8707 resource indicator from discovered endpoints.
+    /// Records and persists the RFC 8707 resource indicator from discovery.
     /// A missing value leaves any previously discovered indicator untouched.
-    async fn remember_resource(&self, resource: Option<String>) {
-        if let Some(resource) = resource {
-            *self.resource.write().await = Some(resource);
+    async fn remember_resource(&self, resource: Option<String>) -> Result<(), OAuthError> {
+        let Some(resource) = resource else {
+            return Ok(());
+        };
+        // 永続化を先に行い、成功した場合だけメモリへ反映する。失敗時に
+        // 未永続化の値が残ると restore_resource が早期 return して再試行できない。
+        auth::try_update_resource(
+            &self.mcp_name,
+            Some(resource.clone()),
+            Some(&self.server_url),
+        )
+        .await?;
+        *self.resource.write().await = Some(resource);
+        Ok(())
+    }
+
+    /// Restore the RFC 8707 resource indicator from the persistent auth store.
+    ///
+    /// A fresh manager is constructed for every request and after a restart,
+    /// so its in-memory slot starts empty. Reading the indicator back before
+    /// an authorization request is assembled keeps `authorize_url` and the
+    /// token exchange bound to the same value across reloads. An indicator
+    /// already discovered in this process takes precedence.
+    async fn restore_resource(&self) -> Result<(), OAuthError> {
+        {
+            let current = self.resource.read().await;
+            if current.is_some() {
+                return Ok(());
+            }
         }
+        let restored = auth::try_get_for_url(&self.mcp_name, &self.server_url)
+            .await?
+            .and_then(|entry| entry.resource);
+        // 書き込みロック内で再度確認し、 discovering 側が新値を入れた直後の
+        // 古い disk 値で上書きしないようにする。
+        let mut slot = self.resource.write().await;
+        if slot.is_none() {
+            if let Some(resource) = restored {
+                *slot = Some(resource);
+            }
+        }
+        Ok(())
     }
 
     /// Fill only missing fields from a result produced by another manager
     /// instance, so explicitly configured values keep precedence.
-    async fn apply_prepared(&self, prepared: &PreparedClient) {
+    async fn apply_prepared(&self, prepared: &PreparedClient) -> Result<(), OAuthError> {
         {
             let mut config = self.config.write().await;
             if config.auth_url.is_empty() {
@@ -334,7 +372,7 @@ impl McpOAuthManager {
                 config.client_secret = prepared.client_secret.clone();
             }
         }
-        self.remember_resource(prepared.resource.clone()).await;
+        self.remember_resource(prepared.resource.clone()).await
     }
 
     /// Validate config and return parsed URL components.
@@ -349,6 +387,7 @@ impl McpOAuthManager {
     /// Ensures `auth_url` / `token_url` are populated, discovering them when
     /// they are not configured.
     pub async fn ensure_endpoints(&self) -> Result<(), OAuthError> {
+        self.restore_resource().await?;
         {
             let config = self.config.read().await;
             if !config.auth_url.is_empty() && !config.token_url.is_empty() {
@@ -385,7 +424,7 @@ impl McpOAuthManager {
             }
         }
 
-        self.remember_resource(endpoints.resource).await;
+        self.remember_resource(endpoints.resource).await?;
         Ok(())
     }
 
@@ -397,6 +436,10 @@ impl McpOAuthManager {
     /// Metadata Document, or dynamic registration. Only the first and last are
     /// implemented here; without either, the flow fails rather than guessing.
     pub async fn prepare(&self) -> Result<(), OAuthError> {
+        // A caller (or a restart) constructs a fresh manager with no in-memory
+        // indicator; recover the persisted one before reusing or rediscovering.
+        self.restore_resource().await?;
+
         // Serialize discovery + dynamic registration per (mcp_name, server_url)
         // across every manager instance in this process. Callers that build a
         // fresh manager per request would otherwise register the same server
@@ -408,7 +451,7 @@ impl McpOAuthManager {
         let slot = prepare_slot(&key);
         let mut prepared_guard = slot.lock().await;
         if let Some(prepared) = prepared_guard.as_ref() {
-            self.apply_prepared(prepared).await;
+            self.apply_prepared(prepared).await?;
             return Ok(());
         }
 
@@ -453,7 +496,7 @@ impl McpOAuthManager {
                 }
             }
             registration_endpoint = endpoints.registration_endpoint;
-            self.remember_resource(endpoints.resource).await;
+            self.remember_resource(endpoints.resource).await?;
 
             // Persist endpoints so a restart can resume the flow.
             let (auth_url, token_url) = {
@@ -573,6 +616,9 @@ impl McpOAuthManager {
         // Age out abandoned flows before issuing a new state. Called before
         // taking the write lock below, so it cannot deadlock on `pending`.
         self.reclaim_expired_pending().await?;
+        // The manager may be freshly constructed after a restart; recover the
+        // stored indicator before assembling the authorization URL.
+        self.restore_resource().await?;
 
         // One write lock spans state issuance, disk persistence and the in-memory
         // update. Concurrent calls can no longer interleave their PKCE/CSRF
@@ -641,6 +687,9 @@ impl McpOAuthManager {
         if reclaimed.iter().any(|expired| expired == state) {
             return Err(OAuthError::FlowExpired);
         }
+        // Same indicator as the authorization request must be restored before
+        // the token exchange, even when this manager was created by a restart.
+        self.restore_resource().await?;
 
         // Recover verifier + expected state.
         let (verifier_secret, expected_state) = {
@@ -1022,6 +1071,7 @@ mod tests {
     const DUMMY_AUTH_URL: &str = "https://example.invalid/authorize";
     const DUMMY_TOKEN_URL: &str = "https://example.invalid/token";
     const DUMMY_SERVER_URL: &str = "https://example.invalid";
+    const DUMMY_RESOURCE: &str = "https://mcp.example.invalid/mcp";
     const DUMMY_REDIRECT_URI: &str = "http://127.0.0.1:19876/mcp/oauth/callback";
 
     fn dummy_config() -> McpOAuthConfig {
@@ -1216,11 +1266,11 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_endpoints_is_noop_when_configured() {
+        let store = TestAuthFile::new("ensure-configured", false);
         let manager = manager_with(dummy_config());
         let scopes_before = manager.config.read().await.scopes.clone();
 
-        manager
-            .ensure_endpoints()
+        with_isolated_store(&store, || manager.ensure_endpoints())
             .await
             .expect("configured endpoints must not trigger discovery");
 
@@ -1260,15 +1310,152 @@ mod tests {
 
     #[tokio::test]
     async fn remember_resource_keeps_discovered_indicator() {
+        let store = TestAuthFile::new("remember-resource", false);
         let manager = manager_with(dummy_config());
-        manager
-            .remember_resource(Some("https://mcp.example.invalid/mcp".to_string()))
-            .await;
-        // A later discovery without the field must not erase a known value.
-        manager.remember_resource(None).await;
+        with_isolated_store(&store, || {
+            let manager = &manager;
+            async move {
+                manager
+                    .remember_resource(Some(DUMMY_RESOURCE.to_string()))
+                    .await?;
+                // A later discovery without the field must not erase a known value.
+                manager.remember_resource(None).await?;
+                Ok::<_, OAuthError>(())
+            }
+        })
+        .await
+        .expect("remember_resource must persist to an isolated store");
 
         let resource = manager.resource.read().await;
-        assert_eq!(resource.as_deref(), Some("https://mcp.example.invalid/mcp"));
+        assert_eq!(resource.as_deref(), Some(DUMMY_RESOURCE));
+    }
+
+    #[tokio::test]
+    async fn failed_resource_persistence_leaves_memory_unchanged() {
+        let corrupt = TestAuthFile::new("resource-persist-fail", true);
+        let manager = manager_with(dummy_config());
+        let err = with_isolated_store(&corrupt, || {
+            let manager = &manager;
+            async move {
+                manager
+                    .remember_resource(Some(DUMMY_RESOURCE.to_string()))
+                    .await
+            }
+        })
+        .await
+        .expect_err("corrupt store must fail resource persistence");
+        assert!(matches!(err, OAuthError::AuthStore(_)), "unexpected: {err}");
+        assert!(
+            manager.resource.read().await.is_none(),
+            "no unpersisted indicator may be installed in memory"
+        );
+
+        // 正常な store では永続化とメモリ反映がともに成功する。
+        let valid = TestAuthFile::new("resource-persist-ok", false);
+        with_isolated_store(&valid, || {
+            let manager = &manager;
+            async move {
+                manager
+                    .remember_resource(Some(DUMMY_RESOURCE.to_string()))
+                    .await
+            }
+        })
+        .await
+        .expect("valid store must persist the indicator");
+        assert_eq!(
+            manager.resource.read().await.as_deref(),
+            Some(DUMMY_RESOURCE)
+        );
+    }
+
+    /// M-11 regression: the indicator persisted during discovery survives a
+    /// "restart" (a fresh manager) and is attached to both the authorization
+    /// request and the token exchange. Only the isolated auth store and a
+    /// loopback token mock are used; no real credentials or external network.
+    #[tokio::test]
+    async fn resource_survives_reload_in_authorize_and_token_requests() {
+        ensure_no_proxy_for_loopback();
+        let store = TestAuthFile::new("resource-reload", false);
+
+        with_isolated_store(&store, || {
+            async move {
+                // First process: discovery remembers and persists the indicator.
+                let first = manager_with(dummy_config());
+                first
+                    .remember_resource(Some(DUMMY_RESOURCE.to_string()))
+                    .await?;
+                let persisted = auth::try_get_for_url("dummy-server", DUMMY_SERVER_URL)
+                    .await?
+                    .expect("auth entry must exist")
+                    .resource;
+                assert_eq!(persisted.as_deref(), Some(DUMMY_RESOURCE));
+
+                // Restart: a fresh manager starts empty until it is reloaded.
+                let mut token_mock = TokenMock::spawn();
+                let config = McpOAuthConfig {
+                    token_url: token_mock.token_url.clone(),
+                    ..dummy_config()
+                };
+                let reloaded = McpOAuthManager::new(
+                    "dummy-server".to_string(),
+                    DUMMY_SERVER_URL.to_string(),
+                    config,
+                );
+                assert!(reloaded.resource.read().await.is_none());
+                reloaded.restore_resource().await?;
+                assert_eq!(
+                    reloaded.resource.read().await.as_deref(),
+                    Some(DUMMY_RESOURCE)
+                );
+
+                // (a) authorize_url carries the restored indicator.
+                let url = reloaded.start_auth().await?;
+                let parsed = url::Url::parse(&url).expect("authorization URL must parse");
+                let auth_resources: Vec<String> = parsed
+                    .query_pairs()
+                    .filter(|(key, _)| key.as_ref() == "resource")
+                    .map(|(_, value)| value.into_owned())
+                    .collect();
+                assert_eq!(auth_resources, vec![DUMMY_RESOURCE.to_string()]);
+                let state = parsed
+                    .query_pairs()
+                    .find(|(key, _)| key.as_ref() == "state")
+                    .map(|(_, value)| value.into_owned())
+                    .expect("authorization URL must carry a state");
+
+                // (b) the token request carries the same indicator after reload.
+                reloaded.finish_auth("dummy-code", &state).await?;
+                let requests = token_mock.captured_requests();
+                let bodies: Vec<&str> = requests
+                    .iter()
+                    .filter_map(|request| request.split_once("\r\n\r\n").map(|(_, body)| body))
+                    .collect();
+                assert_eq!(
+                    bodies.len(),
+                    1,
+                    "exactly one token exchange must reach the loopback mock"
+                );
+                let params: Vec<(String, String)> =
+                    url::form_urlencoded::parse(bodies[0].as_bytes())
+                        .into_owned()
+                        .collect();
+                let token_resources: Vec<&str> = params
+                    .iter()
+                    .filter(|(key, _)| key == "resource")
+                    .map(|(_, value)| value.as_str())
+                    .collect();
+                assert_eq!(token_resources, vec![DUMMY_RESOURCE]);
+
+                // Saving tokens must not drop the persisted indicator.
+                let entry = auth::try_get_for_url("dummy-server", DUMMY_SERVER_URL)
+                    .await?
+                    .expect("auth entry must survive token persistence");
+                assert_eq!(entry.resource.as_deref(), Some(DUMMY_RESOURCE));
+                Ok::<_, OAuthError>(())
+            }
+        })
+        .await
+        .expect("resource reload scenario must run");
     }
 
     // --- fail-loud auth store regression tests -------------------------------
@@ -1717,6 +1904,7 @@ mod tests {
         token_url: String,
         hits: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
+        requests: Arc<StdMutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
         thread: Option<thread::JoinHandle<()>>,
     }
@@ -1729,10 +1917,12 @@ mod tests {
             let hits = Arc::new(AtomicUsize::new(0));
             let active = Arc::new(AtomicUsize::new(0));
             let peak = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(StdMutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
             let hits_for_thread = Arc::clone(&hits);
             let active_for_thread = Arc::clone(&active);
             let peak_for_thread = Arc::clone(&peak);
+            let requests_for_thread = Arc::clone(&requests);
             let stop_for_thread = Arc::clone(&stop);
             let thread = thread::spawn(move || {
                 listener
@@ -1745,11 +1935,16 @@ mod tests {
                             let hits = Arc::clone(&hits_for_thread);
                             let active = Arc::clone(&active_for_thread);
                             let peak = Arc::clone(&peak_for_thread);
+                            let requests = Arc::clone(&requests_for_thread);
                             handlers.push(thread::spawn(move || {
                                 stream
                                     .set_read_timeout(Some(Duration::from_secs(5)))
                                     .expect("mock stream read timeout");
-                                let _request = read_http_request(&mut stream);
+                                let request = read_http_request(&mut stream);
+                                requests
+                                    .lock()
+                                    .expect("mock requests lock")
+                                    .push(request);
                                 let in_flight = active.fetch_add(1, Ordering::SeqCst) + 1;
                                 peak.fetch_max(in_flight, Ordering::SeqCst);
                                 // Widen the overlap window: without the shared
@@ -1785,9 +1980,21 @@ mod tests {
                 token_url,
                 hits,
                 peak,
+                requests,
                 stop,
                 thread: Some(thread),
             }
+        }
+
+        /// Stop the mock and return the captured HTTP request texts (headers
+        /// and form body). Used to verify RFC 8707 params on the wire without
+        /// any external network access.
+        fn captured_requests(&mut self) -> Vec<String> {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            self.requests.lock().expect("mock requests lock").clone()
         }
 
         /// Stop the accept loop and join the threads, then return the final
