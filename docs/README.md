@@ -35,6 +35,10 @@ This documentation set describes the current **OpenCodeRust** codebase
 - [ADR-0009: API 互換性の方針](adr/adr-0009-api-compatibility.md)
 - [ADR-0010: プラグイン信頼モデル](adr/adr-0010-plugin-trust-model.md)
 
+## Analysis
+
+- [Parity gap priorities](parity-gap-priorities.md) – ローカル調査に基づく暫定優先度と未確認事項。
+
 ## Module documentation
 
 - [Agent](opencode-agent.md) – Registration, execution, and messages
