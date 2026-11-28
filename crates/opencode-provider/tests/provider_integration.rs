@@ -233,29 +233,20 @@ const ANTHROPIC_SSE_BODY: &str = concat!(
 
 /// 1 接続だけを処理するローカル HTTP モックを起動する。
 ///
-/// ループバックへの bind が不可な環境では `SKIPPED` マーカーを出して `None` を返す。
+/// ループバックへの bind / `local_addr` 取得が不可な環境では明示的に失敗させる
+/// （false green を避けるため、呼び出し側へ `None` を返して early return させない）。
 /// 新規依存は使わず、`std::net::TcpListener` と `std::thread` のみで構成する。
 /// 呼び出し側の `ensure_no_proxy()` がループバックをプロキシ対象外にするため、
 /// 実行者のプロキシ設定に依存しない（ガードは終了時に元値を復元する）。
-fn spawn_anthropic_sse_mock(writes: Vec<Vec<u8>>) -> Option<(String, std::thread::JoinHandle<()>)> {
+fn spawn_anthropic_sse_mock(writes: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::Duration;
 
-    let listener = match TcpListener::bind("127.0.0.1:0") {
-        Ok(listener) => listener,
-        Err(err) => {
-            eprintln!("SKIPPED: loopback TCP bind unavailable: {err}");
-            return None;
-        }
-    };
-    let addr = match listener.local_addr() {
-        Ok(addr) => addr,
-        Err(err) => {
-            eprintln!("SKIPPED: loopback TCP address unavailable: {err}");
-            return None;
-        }
-    };
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback TCP bind must succeed");
+    let addr = listener
+        .local_addr()
+        .expect("loopback TCP address must be available");
 
     let content_length: usize = writes.iter().map(Vec::len).sum();
     let headers = format!(
@@ -286,7 +277,7 @@ fn spawn_anthropic_sse_mock(writes: Vec<Vec<u8>>) -> Option<(String, std::thread
         }
     });
 
-    Some((format!("http://{addr}"), handle))
+    (format!("http://{addr}"), handle)
 }
 
 async fn collect_anthropic_events(base_url: &str) -> Vec<StreamEvent> {
@@ -341,11 +332,7 @@ fn assert_expected_anthropic_events(events: &[StreamEvent]) {
 #[tokio::test]
 async fn anthropic_stream_single_chunk_events_unchanged() {
     let _no_proxy = ensure_no_proxy().await;
-    let Some((base_url, server)) =
-        spawn_anthropic_sse_mock(vec![ANTHROPIC_SSE_BODY.as_bytes().to_vec()])
-    else {
-        return; // SKIPPED マーカーはヘルパが出力済み
-    };
+    let (base_url, server) = spawn_anthropic_sse_mock(vec![ANTHROPIC_SSE_BODY.as_bytes().to_vec()]);
 
     let events = collect_anthropic_events(&base_url).await;
     let _ = server.join();
@@ -372,12 +359,10 @@ async fn anthropic_stream_reassembles_data_line_split_across_writes() {
     assert!(first_write.ends_with("\"text\":\"hel"));
     assert!(second_write.starts_with("lo\"}}"));
 
-    let Some((base_url, server)) = spawn_anthropic_sse_mock(vec![
+    let (base_url, server) = spawn_anthropic_sse_mock(vec![
         first_write.as_bytes().to_vec(),
         second_write.as_bytes().to_vec(),
-    ]) else {
-        return; // SKIPPED マーカーはヘルパが出力済み
-    };
+    ]);
 
     let events = collect_anthropic_events(&base_url).await;
     let _ = server.join();
@@ -397,11 +382,8 @@ async fn anthropic_stream_preserves_multibyte_text_split_mid_character() {
     let body_bytes = ANTHROPIC_SSE_BODY_JAPANESE.as_bytes();
     let (first_write, second_write) = body_bytes.split_at(split_at);
 
-    let Some((base_url, server)) =
-        spawn_anthropic_sse_mock(vec![first_write.to_vec(), second_write.to_vec()])
-    else {
-        return; // SKIPPED マーカーはヘルパが出力済み
-    };
+    let (base_url, server) =
+        spawn_anthropic_sse_mock(vec![first_write.to_vec(), second_write.to_vec()]);
 
     let events = collect_anthropic_events(&base_url).await;
     let _ = server.join();
