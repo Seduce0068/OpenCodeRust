@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `cli`: ユーザー向け案内の旧 `opencode` コマンドを `opencoderust` へ統一し、
+  単一情報源と回帰テストを追加（2026-11-28）
+- `provider`: Anthropic SSE ループバックモックの bind 失敗時 graceful skip を
+  明示失敗へ変更（false green 解消、2026-11-28）
 - `cli`: config 定義のカスタムエージェントを `default_agent` に設定する経路の
   回帰テストを追加（2026-11-28、swarm-coding R1-R6）
 - `docs`: ADR-0009 / MAPPING.md / todo.md の `/experimental/generate` 参照行を

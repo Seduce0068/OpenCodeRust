@@ -23,19 +23,21 @@ status: current
 
 ### 優先度: 高（swarm review+discovery 2026-11-28）
 
-- [ ] **Anthropic SSE モックの bind 失敗が graceful skip で green になる**
-  — `provider_integration.rs:245-250, 344-348` / R5-TS / high / confirmed
-  - `spawn_anthropic_sse_mock` が None を返すと呼び出し側が `return` するため
-    bind 不可環境で回帰テストが何も検証せず成功する。明示失敗へ変更する。
+- [x] **Anthropic SSE モックの bind 失敗が graceful skip で green になる**
+  — `provider_integration.rs:236-249` / R5-TS / high / confirmed
+  - 2026-11-28 対応済み: Option 戻り値と early return を除去し、bind / local_addr
+    失敗を `expect` による明示失敗へ変更。既存アサーションと NO_PROXY ガード維持。
+  - 検証: `cargo test -p opencode-provider anthropic_stream`（3 passed, exit 0）
 - [ ] **破損した session_input.metadata 1 行でサーバ起動が失敗する**
   — `repository.rs:1171` / `server.rs:2566` / R2-ER / high / confirmed
   - `list_pending_all()` の CorruptData が `resume_queued_prompts` の `?` で
     伝播し、ルーター構築前に起動中止。tolerant 経路を追加し、通常 API の
     fail-loud は維持する。
-- [ ] **ユーザー向け案内が存在しない `opencode` コマンドを指示する**
-  — `cli/main.rs:3792, 5246, 5285, 5331` / R5-VU / high / confirmed
-  - 実行バイナリは `opencoderust`。認証・アップグレードの回復手順がそのまま
-    失敗する。定数化したバイナリ名へ統一し回帰テストを追加する。
+- [x] **ユーザー向け案内が存在しない `opencode` コマンドを指示する**
+  — `cli/main.rs:3798, 5258, 5308, 5351` / R5-VU / high / confirmed
+  - 2026-11-28 対応済み: `BIN_NAME` 定数を導入し、認証・upgrade・MCP 案内を
+    `opencoderust` へ統一。旧コマンドが残らないソース走査テストを追加。
+  - 検証: `cargo test -p opencode-cli`（124 passed, exit 0）
 - [ ] **`Config.keybinds` が TUI へ配線されず再割当できない**
   — `keybind.rs:147, 156` / `app_context.rs:145` / `schema.rs:151`
   / R5-UX / high / confirmed
@@ -44,10 +46,14 @@ status: current
 
 ### 優先度: 中（swarm review+discovery 2026-11-28）
 
-- [ ] **HTTP/TUI 経路の LSP ツールが placeholder を返す**
-  — `server/Cargo.toml:21` / `cli/Cargo.toml:25` / `lsp_tool.rs:160` / R1-AR / confirmed
-  - server が `opencode-tool` を `features=["lsp"]` なしで依存。CLI のみ有効。
-    feature を揃えるか未配線経路ではツール登録を止め、経路差を明記する。
+- [ ] **HTTP/TUI 経路の LSP ツールが実処理されない（設計判断待ち）**
+  — `server/Cargo.toml:21` / `lsp_tool.rs:189, 367` / `tool.rs:418-439`
+  / R1-AR + R4-iter6 / confirmed
+  - 2026-11-28: `features=["lsp"]` を試行したが、`ToolContext.lsp_registry` が
+    `None` のままで "LSP registry not available" を返すだけの false green と
+    判明し差し戻し。本番 ToolContext 生成箇所（executor.rs / main.rs / prompt.rs）
+    への `LspClientRegistry` 構築・`with_lsp_registry` 注入が必要（ライフサイクル
+    設計を含むためユーザー承認待ち）。feature 追加のみで LSP 対応と説明しない。
 - [ ] **`/log` の `message` に機微情報マスクが未適用**
   — `routes.rs:7363-7379` / R4-OB / confirmed
   - `extra` はマスク済みだが `message` は制御文字除去のみ。`token=...` 等が
@@ -1155,6 +1161,11 @@ status: current
 
 ## メモ
 
+- 2026-11-28 swarm-coding イテレーション6: R2 3件 → R4 1件 → R5 親が
+  Runtime Proof で採用/却下 → R6 検証。採用: Anthropic モックの明示失敗化、
+  CLI 案内文の BIN_NAME 統一（env! 化とサブコマンド走査拡張）。
+  却下: server の lsp feature 追加は `LspClientRegistry` 未配線で false green
+  のため差し戻し、設計判断待ちとして未着手へ戻した。
 - 2026-11-28 swarm review+discovery（6観点・R6 集約）: 47 件の指摘を重複
   排除のうえ 高4 / 中15 / 低7 を `## 未着手` へ追記。却下・保留:
   CI @v1 と ADR-0008 文書群は同一根拠を統合。ワイルドカード bind 時の
