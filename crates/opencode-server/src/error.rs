@@ -46,21 +46,72 @@ fn is_secret_key(key: &str) -> bool {
         .any(|suffix| normalized.ends_with(suffix))
 }
 
+/// エラー詳細の末尾に付く一般的な結果語かどうかを判定する。
+///
+/// 機微値の後続語を伏せ続けると `failed` などの結果語まで消えてトレース可能性が
+/// 失われるため、値語を 1 語以上マスクした後に限りマスクを解除する目印として使う。
+/// 結果語そのものを秘密として扱うことはしない（キー名側は常に伏せる）。
+fn is_result_word(word: &str) -> bool {
+    const RESULT_WORDS: &[&str] = &[
+        "failed",
+        "failure",
+        "rejected",
+        "denied",
+        "expired",
+        "invalid",
+        "error",
+        "errors",
+        "timeout",
+        "timed_out",
+        "unavailable",
+        "refused",
+        "succeeded",
+        "success",
+        "done",
+    ];
+    let lowered = word.to_ascii_lowercase();
+    RESULT_WORDS.contains(&lowered.as_str())
+}
+
 /// 内部エラーの詳細を tracing ログへ出す前に、パスとトークンらしい値を伏せる。
 ///
 /// クライアントには汎用メッセージと相関 ID だけを返し、内部詳細はログへ残す。
 /// その際にファイルパス（`/...` / `C:\...` / URL）や認証トークン値がログへ
 /// 流出しないよう、該当する単語を `<redacted>` に置換する。
+/// マスク継続中でも表示してよい既知のログフィールド名。
+///
+/// `def=123` のような値内部の代入記号を新しい KeyValue と誤認して公開する
+/// ことを防ぐため、境界として認めるキー名を既知のものへ限定する。
+fn is_known_log_field(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "status"
+            | "model"
+            | "error"
+            | "type"
+            | "request_id"
+            | "session_id"
+            | "service"
+            | "code"
+            | "id"
+            | "duration"
+            | "attempt"
+            | "retry"
+            | "provider"
+            | "message"
+    )
+}
+
 pub(crate) fn redact_sensitive_detail(detail: &str) -> String {
     // ログ側のマスクは山括弧形式 `<redacted>` に固定する。
     // UI 表示側（opencode-tui）は `[redacted]` を用いる。共有定数を新設しない
     // スコープのため、テストで値を固定して形式の漂移を検出する。
     const REDACTED: &str = "<redacted>";
-    let mut words: Vec<&str> = Vec::new();
+    let words: Vec<&str> = detail.split_whitespace().collect();
+    let mut words_out: Vec<&str> = Vec::with_capacity(words.len());
     let mut redact_next = false;
-    let mut redaction_budget = 0usize;
-    const MAX_REDACTED_VALUE_WORDS: usize = 1;
-    for word in detail.split_whitespace() {
+
+    for (index, word) in words.iter().enumerate() {
         let trimmed = word.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']'));
         let key = trimmed.split(['=', ':']).next().unwrap_or("");
         let secret_key = is_secret_key(key);
@@ -69,27 +120,30 @@ pub(crate) fn redact_sensitive_detail(detail: &str) -> String {
             && trimmed
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '='));
-        // 機微キーを含む語は値が 24 文字未満でも漏洩し得るため語全体を伏せる。
-        // 後続語は redact_next で長さに関わらず常に伏せる（キーと値が別語でも安全）。
-        if redact_next || secret_key || looks_like_path || looks_like_token {
-            words.push(REDACTED);
+        // 既知フィールドの境界、または末尾の結果語だけがマスクを解除する。
+        // 語数上限は設けず、長い秘密値の後続語が漏れないようにする。
+        let known_boundary =
+            (word.contains('=') || word.contains(':')) && !secret_key && is_known_log_field(key);
+        let trailing_result = is_result_word(trimmed) && index + 1 == words.len();
+        let release = known_boundary || trailing_result;
+
+        if redact_next && !release {
+            words_out.push(REDACTED);
         } else {
-            words.push(word);
-        }
-        // 機微キー検出後は、次の `key=` / `key:` による新しいKeyValueが出るまで
-        // 値の一部として伏せ続ける（"secret: ab cd ef failed" の複数語に対応）。
-        let starts_new_assignment = word.contains('=') || word.contains(':');
-        if secret_key {
-            redact_next = true;
-            redaction_budget = MAX_REDACTED_VALUE_WORDS;
-        } else if redact_next {
-            redaction_budget = redaction_budget.saturating_sub(1);
-            if redaction_budget == 0 || (starts_new_assignment && !is_secret_key(key)) {
+            if release {
                 redact_next = false;
+            }
+            if secret_key || looks_like_path || looks_like_token {
+                words_out.push(REDACTED);
+            } else {
+                words_out.push(word);
+            }
+            if secret_key {
+                redact_next = true;
             }
         }
     }
-    words.join(" ")
+    words_out.join(" ")
 }
 
 /// 相関 ID を払い出し、redact 済みの構造化フィールド付きでサーバエラーを記録する。
@@ -562,6 +616,77 @@ mod tests {
             assert!(!redacted.contains(leaked), "leaked {leaked}: {redacted}");
         }
         assert!(redacted.contains("<redacted>"), "{redacted}");
+    }
+
+    #[test]
+    fn redacted_internal_detail_hides_multiword_secret_values_but_keeps_result_word() {
+        // 回帰ガード (task-23): "secret: ab cd ef failed" の複数語値はすべて伏せる。
+        // 旧実装は budget=1 のため 2 語目以降 (cd / ef) がレスポンス本文と
+        // tracing ログへ漏れていた。結果語 failed はトレース可能性のため残す。
+        let redacted = redact_sensitive_detail("secret: ab cd ef failed");
+        assert_eq!(
+            redacted, "<redacted> <redacted> <redacted> <redacted> failed",
+            "all value words must be masked while the trailing result word stays: {redacted}"
+        );
+        for leaked in ["ab", "cd", "ef"] {
+            assert!(!redacted.contains(leaked), "leaked {leaked}: {redacted}");
+        }
+        assert!(redacted.ends_with("failed"), "{redacted}");
+    }
+
+    #[test]
+    fn redacted_internal_detail_masks_long_values_and_mid_value_result_words() {
+        // R4-iter7: 語数上限を撤廃し、4 語目以降と値途中の結果語も漏らさない。
+        let redacted = redact_sensitive_detail("secret: ab cd ef gh failed");
+        assert_eq!(
+            redacted, "<redacted> <redacted> <redacted> <redacted> <redacted> failed",
+            "long value words must stay masked: {redacted}"
+        );
+        for leaked in ["ab", "cd", "ef", "gh"] {
+            assert!(!redacted.contains(leaked), "leaked {leaked}: {redacted}");
+        }
+
+        // 値の途中に現れる結果語で解除してはならない。
+        let redacted = redact_sensitive_detail("secret: alpha failed beta");
+        assert_eq!(
+            redacted, "<redacted> <redacted> <redacted> <redacted>",
+            "mid-value result word must not release masking: {redacted}"
+        );
+        assert!(!redacted.contains("beta"), "{redacted}");
+    }
+
+    #[test]
+    fn redacted_internal_detail_does_not_release_on_value_assignment() {
+        // R4-iter7: 値に含まれる `=` を既知以外のキー境界と誤認しない。
+        let redacted = redact_sensitive_detail("secret: ab cd def=123 status: ok");
+        assert_eq!(
+            redacted, "<redacted> <redacted> <redacted> <redacted> status: ok",
+            "value assignment must not release masking: {redacted}"
+        );
+        assert!(!redacted.contains("def=123"), "{redacted}");
+    }
+
+    #[test]
+    fn redacted_internal_detail_releases_at_next_key_boundary() {
+        // 回帰ガード (task-23): 機微キーでない新しい KeyValue が出たら必ず解除し、
+        // それ以降の通常語はマスクせず表示する（無限マスクでメッセージを壊さない）。
+        let redacted = redact_sensitive_detail("secret: ab cd status: ok model=openai");
+        assert_eq!(
+            redacted, "<redacted> <redacted> <redacted> status: ok model=openai",
+            "normal words after a new key must remain visible: {redacted}"
+        );
+        for leaked in ["ab", "cd"] {
+            assert!(!redacted.contains(leaked), "leaked {leaked}: {redacted}");
+        }
+        assert!(redacted.contains("status: ok"), "{redacted}");
+        assert!(redacted.contains("model=openai"), "{redacted}");
+    }
+
+    #[test]
+    fn redacted_internal_detail_keeps_non_secret_lines_intact() {
+        // 回帰ガード (task-23): 秘密キーを含まない行は過剰マスクしない。
+        let detail = "find_text scan task failed: JoinError model=openai status=ok duration=12ms";
+        assert_eq!(redact_sensitive_detail(detail), detail);
     }
 
     #[test]
