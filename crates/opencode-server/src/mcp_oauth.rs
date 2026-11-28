@@ -143,6 +143,33 @@ pub struct McpOAuthManager {
     oauth_clients: Arc<RwLock<HashMap<String, Arc<RealOAuthManager>>>>,
 }
 
+/// Log-safe label for a failed connect.
+///
+/// `McpClientError` display text can embed URLs, filesystem paths and
+/// credentials (e.g. a Bearer token in a header). The error is accepted so
+/// every call site shares one policy, but it is deliberately never formatted
+/// into logs. The raw error is still returned to API callers through
+/// `McpServerInfo::error`, which is part of the wire contract.
+fn connect_failure_log_message(_error: &McpClientError) -> &'static str {
+    "Connect failed"
+}
+
+/// Log-safe label for an unavailable OAuth client.
+///
+/// `McpOAuthError` display text can carry discovery URLs or token values, so
+/// only a fixed message is recorded.
+fn oauth_client_unavailable_log_message(_error: &McpOAuthError) -> &'static str {
+    "OAuth client unavailable"
+}
+
+/// Emits the fixed warning used when removing an existing MCP client fails.
+///
+/// Centralized so the "never format client errors into tracing" policy is both
+/// consistent and directly testable with a dummy error.
+fn warn_client_removal_failure(server_name: &str, _error: &McpClientError) {
+    tracing::warn!(server = server_name, "failed to remove existing MCP client");
+}
+
 impl McpOAuthManager {
     pub fn new() -> Self {
         Self {
@@ -440,7 +467,7 @@ impl McpOAuthManager {
         let info = match managed.config {
             McpRuntimeConfig::Local(local) => {
                 if let Err(error) = self.clients.remove(server_name).await {
-                    tracing::warn!(server = server_name, %error, "failed to remove existing MCP client");
+                    warn_client_removal_failure(server_name, &error);
                 }
 
                 let env = local
@@ -480,7 +507,7 @@ impl McpOAuthManager {
                         }
                     }
                     Err(error) => {
-                        self.log_event(server_name, "error", format!("Connect failed: {}", error))
+                        self.log_event(server_name, "error", connect_failure_log_message(&error))
                             .await;
                         McpServerInfo {
                             name: server_name.to_string(),
@@ -534,14 +561,14 @@ impl McpOAuthManager {
                                 self.log_event(
                                     server_name,
                                     "warn",
-                                    format!("OAuth client unavailable: {}", error),
+                                    oauth_client_unavailable_log_message(&error),
                                 )
                                 .await;
                             }
                         }
                     }
                     if let Err(error) = self.clients.remove(server_name).await {
-                        tracing::warn!(server = server_name, %error, "failed to remove existing MCP client");
+                        warn_client_removal_failure(server_name, &error);
                     }
                     match self
                         .clients
@@ -590,7 +617,7 @@ impl McpOAuthManager {
                             self.log_event(
                                 server_name,
                                 "error",
-                                format!("Connect failed: {}", error),
+                                connect_failure_log_message(&error),
                             )
                             .await;
                             McpServerInfo {
@@ -1075,6 +1102,68 @@ pub enum McpOAuthError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal tracing capture for tests, without adding a dependency.
+    mod log_capture {
+        use std::fmt::Write as _;
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        #[derive(Clone, Default)]
+        pub(crate) struct LogBuffer(Arc<Mutex<String>>);
+
+        impl LogBuffer {
+            pub(crate) fn text(&self) -> String {
+                self.0.lock().expect("log buffer lock").clone()
+            }
+        }
+
+        struct CaptureVisitor(LogBuffer);
+
+        impl Visit for CaptureVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                let mut guard = self.0 .0.lock().expect("log buffer lock");
+                let buffer: &mut String = &mut guard;
+                let _ = write!(buffer, "{}={:?} ", field.name(), value);
+            }
+        }
+
+        pub(crate) struct CaptureSubscriber {
+            buffer: LogBuffer,
+        }
+
+        impl CaptureSubscriber {
+            pub(crate) fn new(buffer: LogBuffer) -> Self {
+                Self { buffer }
+            }
+        }
+
+        impl Subscriber for CaptureSubscriber {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                event.record(&mut CaptureVisitor(self.buffer.clone()));
+            }
+
+            fn enter(&self, _: &Id) {}
+
+            fn exit(&self, _: &Id) {}
+        }
+    }
+
+    use log_capture::{CaptureSubscriber, LogBuffer};
 
     /// Derive the disk key under which the real OAuth manager persists the csrf
     /// state and PKCE verifier for a flow. `start_auth` stores them under
@@ -1630,6 +1719,46 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://{addr}/mcp"), seen_authorization)
+    }
+
+    #[derive(Clone)]
+    struct RpcErrorState {
+        message: String,
+    }
+
+    /// MCP mock whose initialize reply is a JSON-RPC error carrying `message`.
+    /// The client turns it into `McpClientError::ServerError(message)`, which
+    /// lets a regression test inject a sentinel through the real connect path.
+    async fn spawn_mock_mcp_with_rpc_error(message: String) -> String {
+        async fn handler(
+            axum::extract::State(state): axum::extract::State<RpcErrorState>,
+            body: String,
+        ) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let id = request
+                .get("id")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32000, "message": state.message},
+            }))
+            .into_response()
+        }
+
+        let app = axum::Router::new()
+            .route("/mcp", axum::routing::post(handler))
+            .with_state(RpcErrorState { message });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/mcp")
     }
 
     #[tokio::test]
@@ -2743,5 +2872,123 @@ mod tests {
                 "server must stay visible to disk reconciliation (iteration {i})"
             );
         }
+    }
+
+    // --- R2-ML02: raw client / OAuth errors must never reach logs ------------
+
+    /// Sentinel contains a URL, a filesystem path and a marker-like value.
+    /// It deliberately avoids `user:password@` so secret scanners do not
+    /// mistake the fixture for a real credential URI.
+    const LEAK_SENTINEL: &str =
+        "https://secret.example.internal/home/me/.creds/mcp?marker=SUPERSECRET123";
+
+    #[test]
+    fn connect_failure_message_is_fixed_for_dummy_error() {
+        let error = McpClientError::TransportError(LEAK_SENTINEL.to_string());
+        let message = connect_failure_log_message(&error);
+        assert_eq!(message, "Connect failed");
+        assert!(
+            !message.contains(LEAK_SENTINEL),
+            "the raw client error must never become a log message"
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_unavailable_log_event_is_fixed_for_dummy_error() {
+        let error = McpOAuthError::OAuthFailed(LEAK_SENTINEL.to_string());
+        let message = oauth_client_unavailable_log_message(&error);
+        assert_eq!(message, "OAuth client unavailable");
+        assert!(!message.contains(LEAK_SENTINEL));
+
+        let manager = McpOAuthManager::new();
+        manager
+            .add_server(
+                "leak-probe".to_string(),
+                McpRuntimeConfig::Remote(RemoteMcpConfig {
+                    url: "https://example.invalid/mcp".to_string(),
+                    ..Default::default()
+                }),
+                true,
+            )
+            .await;
+        manager.log_event("leak-probe", "warn", message).await;
+
+        let logs = manager
+            .get_logs("leak-probe")
+            .await
+            .expect("registered server has logs");
+        assert!(
+            logs.iter()
+                .all(|entry| !entry.message.contains(LEAK_SENTINEL)),
+            "log_event must not store the raw OAuth error"
+        );
+    }
+
+    #[test]
+    fn client_removal_warning_is_fixed_for_dummy_error() {
+        let error = McpClientError::TransportError(LEAK_SENTINEL.to_string());
+        let logs = LogBuffer::default();
+        tracing::subscriber::with_default(CaptureSubscriber::new(logs.clone()), || {
+            warn_client_removal_failure("leak-probe", &error);
+        });
+        let captured = logs.text();
+        assert!(
+            captured.contains("failed to remove existing MCP client"),
+            "the fixed warning must still be emitted: {captured}"
+        );
+        assert!(
+            !captured.contains(LEAK_SENTINEL),
+            "tracing output must not contain the raw client error: {captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_failure_does_not_leak_raw_error_into_tracing_or_log_event() {
+        // Drive the real connect path: the mock returns a JSON-RPC error whose
+        // message is the sentinel, so `add_http` fails with that exact text.
+        let url = spawn_mock_mcp_with_rpc_error(LEAK_SENTINEL.to_string()).await;
+        let manager = McpOAuthManager::new();
+        manager
+            .add_server(
+                "leak-probe".to_string(),
+                McpRuntimeConfig::Remote(RemoteMcpConfig {
+                    url,
+                    oauth_enabled: false,
+                    ..Default::default()
+                }),
+                true,
+            )
+            .await;
+
+        let captured = LogBuffer::default();
+        let guard = tracing::subscriber::set_default(CaptureSubscriber::new(captured.clone()));
+        let status = manager
+            .connect("leak-probe")
+            .await
+            .expect("connect returns runtime status");
+        drop(guard);
+
+        assert_eq!(
+            status.status, "failed",
+            "the sentinel-bearing RPC error must take the failure path"
+        );
+
+        let logs = manager
+            .get_logs("leak-probe")
+            .await
+            .expect("registered server has logs");
+        let messages = logs
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !messages.contains(LEAK_SENTINEL),
+            "log_event must not store the raw client error: {messages}"
+        );
+        assert!(
+            !captured.text().contains(LEAK_SENTINEL),
+            "tracing output must not contain the raw client error"
+        );
     }
 }
