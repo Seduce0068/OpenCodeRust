@@ -624,6 +624,22 @@ pub fn is_token_expired(entry: &AuthEntry) -> Option<bool> {
 }
 
 #[cfg(test)]
+pub(crate) mod env_serial {
+    use std::sync::Mutex;
+
+    /// `OPENCODE_MCP_AUTH_FILE` はプロセス全体の環境変数であり、auth.rs と
+    /// oauth.rs のテストが同時に触ると互いの store を破壊しフレークする。
+    /// 両モジュールのテストはこのロックをテスト終了まで保持して直列化する。
+    pub(crate) static AUTH_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
+        AUTH_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::error::Error as _;
@@ -709,10 +725,12 @@ mod tests {
     struct TempAuthFile {
         dir: PathBuf,
         path: PathBuf,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl TempAuthFile {
         fn new(label: &str) -> Self {
+            let _lock = crate::auth::env_serial::lock();
             let dir = std::env::temp_dir().join(format!(
                 "opencode-mcp-auth-{pid}-{label}",
                 pid = std::process::id()
@@ -720,7 +738,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("create temp dir");
             let path = dir.join("mcp-auth.json");
-            Self { dir, path }
+            Self { dir, path, _lock }
         }
 
         fn activate(&self) {

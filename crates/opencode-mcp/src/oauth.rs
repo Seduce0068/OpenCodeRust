@@ -1350,6 +1350,8 @@ mod tests {
             "no unpersisted indicator may be installed in memory"
         );
 
+        // 共有ロックを解放してから正常な store を生成する（デッドロック回避）。
+        drop(corrupt);
         // 正常な store では永続化とメモリ反映がともに成功する。
         let valid = TestAuthFile::new("resource-persist-ok", false);
         with_isolated_store(&valid, || {
@@ -1481,10 +1483,12 @@ mod tests {
         dir: PathBuf,
         path: PathBuf,
         corrupt: bool,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl TestAuthFile {
         fn new(label: &str, corrupt: bool) -> Self {
+            let _lock = crate::auth::env_serial::lock();
             let dir = std::env::temp_dir().join(format!(
                 "opencode-mcp-oauth-{pid}-{label}",
                 pid = std::process::id()
@@ -1492,7 +1496,12 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("create temp dir");
             let path = dir.join("mcp-auth.json");
-            Self { dir, path, corrupt }
+            Self {
+                dir,
+                path,
+                corrupt,
+                _lock,
+            }
         }
 
         /// (Re)installs the env var and the file contents before every attempt.
