@@ -53,6 +53,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `server`: GET /config と PATCH 応答の秘密マスキングを provider 配下から全設定へ
+  拡張。`env` / `environment` / `headers` の任意キー・大文字・入れ子値と、
+  `secretKey` / `authToken` / `passphrase` 等の別名をカバー
+  （2026-11-28、swarm-coding R1-R6）
+- `config`: レガシー TOML 移行の `config.bak` を Unix で 0600 に固定し、
+  権限設定失敗時は削除して移行を中止（2026-11-28、swarm-coding R1-R6）
+- `deps`: 未使用の workspace 依存 `lazy_static` を削除（2026-11-28）
 - `codemode`: Object 静的メソッドの文言統一と Unicode 文字テスト
   （swarm-coding R1-R6）
 - `session`: タイトル失敗 warn の実経路回帰テストを追加

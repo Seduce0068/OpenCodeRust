@@ -60,6 +60,12 @@ v1 `opencode/src` の subsystem (`agent`、`session`、`tool`、`permission`、
    (2026-11-16 時点、commit `bf8c62a` ほか)。
 2. `protocol` / `client` / `httpapi-codegen` — 権威 HTTP 契約と生成
    client 層が未分化 (Rust は `opencode-server` の routes が唯一の面)。
+   upstream の「`groups/` 36 ファイル、HTTP パス 126 種」は
+   `.cache/investigation/round3-upstream.md:25,150` の間接引用のみである
+   (`docs/investigation-final-report.md` は数値の出典ではない)。参照先 git object は
+   ローカルに無く直接照合は `external_required` (未検証)。ローカルの
+   `.route()` 呼び出しは 109 件 (`crates/opencode-server/src/routes.rs` 実測) だが、
+   upstream の HTTP パス数とは同一指標ではないため比較しない。
 3. `sdk` / `sdk-next` — JS SDK がない。
 4. `function` (cloud sync) と v1 `opencode/src/sync` — 同期基盤がない。
 5. `http-recorder` — HTTP/WS リプレイによるテスト基盤がない。
@@ -69,6 +75,11 @@ v1 `opencode/src` の subsystem (`agent`、`session`、`tool`、`permission`、
 8. `/experimental/*` (analyze / generate / refactor / test) — Rust サーバーでは
    未実装であり、2026-11-18 以降は 501 Not Implemented を返す
    (`opencode-server` の routes)。以前の `"accepted"` placeholder レスポンスは廃止。
+   区別: `/experimental/generate` はハンドラが登録されているが未実装応答の 501
+   (`routes.rs:6823-6827, 6915-6916`)。未登録サブパス
+   `/experimental/generate/{text,image,decisions}` 等は fallback
+   (`routes.rs:198-205, 279`) が 404 を返す。
+   どちらも実処理を提供するハンドラ実装ではない (parity ではない)。
 9. LiteRT-LM プロバイダ — ネイティブ FFI が未リンクで推論不可。2026-11-18 以降は
    `bootstrap.rs` が `litert` を登録せず、`LITERT_MODEL_PATH` / `LITERT_BACKEND`
    は無視される（feature gate なし、FFI 実装後に再有効化が必要）。
@@ -129,7 +140,7 @@ MAPPING baseline (`941e71d`) とは異なる checkout である点に注意。
 | `worktree` (`:109`) | `ConfigWorktree.Info` | 未対応 (破棄) |
 | `update` (`:39`) | 3 リテラル | 未対応 (`autoupdate` 不一致) |
 | `commands` (`:94`) | `Record<String, Cmd.Info>` | 未対応 (alias せず) |
-| `plugins` (`:106`) | string または object[] | 未対応 (`Vec<String>` 不一致) |
+| `plugins` (`:106`) | string / object[] | 未対応 (`plugin: ExplicitStringList`) |
 
 `timezone` 以外はすべて未知キーとして warn のうえ破棄される。`plugins` の
 object 要素は `{package: String, options?: Record<String, unknown>}`、
@@ -157,16 +168,19 @@ alias を見送った理由:
   (`AutoUpdateMode`)。upstream の 3 リテラルをそのまま受けると `disable` も
   `notify` も `Notify(String)` として解釈され意味が変わる。
 - `plugins`: upstream は string または `{package, options}` オブジェクトの
-  配列。`plugin: Vec<String>` に alias すると object 要素で parse が失敗し、
-  「起動を止めない」互換方針に反する。
+  配列。Rust の `plugin` は `ExplicitStringList`
+  (`crates/opencode-config/src/schema.rs:175-181, 132-140`) で serde 形状は
+  文字列配列互換だが、object 要素は parse が失敗し、
+  「起動を止めない」互換方針に反するため alias を見送る。
 - `commands`: 型は近いが upstream の `subagent` 等を落とすため、ここでは
   alias を追加せず現状を明記するのみとする。
 
 Runtime Proof: `schema.rs` の
 `parses_timezone_and_discards_unmapped_upstream_keys` により、上記 6 キーを
 含む JSON が parse 成功し、`timezone` のみ保持されて他は破棄されることを
-確認済み。loader は未知キー名のみ warn し、値はログに出さない
-(`crates/opencode-config/src/loader.rs:629-637`)。
+確認済み。loader は `validate_config_value` が未知キー名のみ warn し、値は
+ログに出さない (`crates/opencode-config/src/loader.rs:1103-1115`)。
+未知キー判定は `unknown_config_keys` (`:1249-1258`) が担う。
 
 ### 未配線の設定フィールド (2026-11-18)
 

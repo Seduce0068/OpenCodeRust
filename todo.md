@@ -26,10 +26,14 @@ status: current
 - [ ] **[H-01]** 秘密情報の平文保存（GitHub PAT）
   - `.env:1` に GitHub PAT が平文、`.envrc:1` の dotenv で direnv 自動ロード、copilot-auth.ts
     が `GITHUB_TOKEN` 参照。取り消し再発行し、リポジトリ外の秘密管理先へ移して dotenv を無効化する
-  - 関連（2026-11-19、combo-sv01/sv06）: `routes.rs:2858-2882` の GET /config マスキングは
-    provider 直下の api_key のみで models.*.apiKey / oauth.client_secret が露出しうる
-    （likely）。`config/loader.rs:383-408` のレガシー移行は {env:...} 展開済み秘密を
-    umask 依存の権限で書き出す（confirmed）。あわせて対処すること
+  - 関連（2026-11-28 更新）: GET /config のマスキングは全設定へ拡張済み
+    （provider / top-level env / mcp.env / mcp.environment / headers /
+    oauth.clientSecret）。models.*.api_key は旧実装でも再帰マスク済みで stale。
+    レガシー移行の opencode.json は 0600 atomic 書き出し済み、config.bak も
+    Unix で 0600 固定＋権限設定失敗時の削除を実装済み。
+  - 残存: Windows の ACL 非対称、config.bak が symlink のケース（ローカル書込権限
+    が必要な speculative）、`.env` のトークン取り消し・再発行（外部認証操作のため
+    ユーザー承認待ち）。
 - [ ] **[H-03]** プラグイン subprocess bridge のサプライチェーン／信頼境界
   - 2026-11-19 一部対応: parse_npm_spec を Result 化し未指定/`*`/dist-tag/range を
     install 前に拒否、npm 名ルール検証、scoped 名保持、`--ignore-scripts` 付与。
@@ -202,11 +206,14 @@ status: current
 
 ### 優先度: 高（残タスク調査で追加）
 
-- [ ] **[P-01 残り]** upstream 126 パスの直接照合と ADR 化
+- [ ] **[P-01 残り]** upstream 126 パスの直接照合（external_required）
   - /api エイリアスは 2026-11-19 に追加済み（既存ルート維持、TUI/CLI 変更不要）。
-    残るは upstream checkout で 126 パスを直接照合し欠落を洗い出すこと、
-    `session_id_from_path()` の /api/session 対応（server.rs follow-up）、
-    および互換方針の ADR 化。upstream 側のパス情報はローカル間接引用のみで speculative。
+    `session_id_from_path()` の /api/session 対応と回帰テストも実装済み
+    （server.rs:1987-1993, 2712-2724）で follow-up は stale。互換方針は ADR-0009
+    に記録済み（2026-11-28）。
+  - 残るは上流 checkout の git object 取得後の 126 パス直接照合のみ。参照先 object
+    はローカルに無く、情報は `.cache/investigation/round3-upstream.md:25,150` の
+    間接引用。ローカル `.route()` は 109 件だが上流 126 とは同一指標ではない。
 - [ ] **[P-02]** `/experimental/generate` の契約が upstream と完全に不一致（現状維持）
   - 2026-11-19 調査（swarm-coding R2）: 推奨は**現状維持（501）＋定義の再設定**。
     Rust 側は既に 501 の not_implemented を返し、旧 placeholder レスポンスは
@@ -215,8 +222,9 @@ status: current
     upstream 契約の一次情報はローカルに無く（間接引用のみ）、full parity は
     5〜10 ファイル・300〜800 行超の speculative 見積り。
     再定義: 「実装」ではなく「サブパス 404 を契約として明記し 501 方針を維持」。
-    follow-up: routes.rs の行番号を 4557-4659 へ更新、MAPPING.md に 404/501 の
-    区別を追記。実 handler 実装は upstream checkout 取得後の別タスク。
+    follow-up（2026-11-28 完了）: 実際の行番号は登録 6823-6827 / ハンドラ
+    6915-6916 へ更新し、MAPPING.md に 404/501 の区別を追記済み。
+    実 handler 実装は upstream checkout 取得後の別タスク。
     text/image/decisions を実装し、一覧・有効/無効 (`routes.rs:4411-4421`) も実処理へ
 
 ### 優先度: 高（swarm review+discovery 2026-11-20）
@@ -947,8 +955,33 @@ status: current
   （2026-11-19、swarm-coding R1-R6）
 - [x] **[M-04 一部]** provider 20 ファイル 62 箇所を api/network_with_source へ置換
   （2026-11-19、swarm-coding R1-R6）
+- [x] **[config API 秘密マスキング]** GET/PATCH 応答の全設定をマスク
+  （2026-11-28、swarm-coding R1-R6）
+  - provider/providers 限定を廃止し Value 全体へ is_secret_key 再帰マスク。
+    env / environment / headers は任意キー・大文字・入れ子配列まで値ベースでマスク。
+    secretKey / authToken / passphrase 等の別名もキー集合へ追加。
+  - 検証: `cargo test -p opencode-server config_for_response`（3 passed, exit 0）
+- [x] **[レガシー移行バックアップ権限]** config.bak を Unix で 0600 に固定
+  （2026-11-28、swarm-coding R1-R6）
+  - fs::copy 直後に set_permissions(0o600)、失敗時は best-effort で削除して移行中止。
+    0644 の元ファイルからの回帰テストを追加。
+  - 検証: `cargo test -p opencode-config legacy_toml_migration`（4 passed, exit 0）
+- [x] **[依存整理]** lazy_static の workspace.dependencies 削除
+  （2026-11-28、親が直接）
+  - Cargo.lock 不変、`cargo check --workspace --all-targets --locked` 警告 0 件。
+- [x] **[ADR-0009 / MAPPING 整合]** API 互換性方針を記録
+  （2026-11-28、swarm-coding R1-R6）
+  - 既存ルート維持 + /api nest、501/404 の区別、上流 126 パス external_required、
+    ローカル 109 件は非同一指標。MAPPING の stale 行番号・型表記を修正。
+  - 検証: markdownlint 0 issues / OKF validator all passed。
 
 ## メモ
+
+- 2026-11-28 swarm-coding イテレーション1: R1 6観点 → R2 2件 + R3 1件 →
+  R4 3件 → R5 親が採用指摘を修正 → R6 検証。R4 の参照行ずれ（501/404、
+  テスト、fallback）、is_secret_key 別名漏れ、config.bak 失敗時残存、
+  任意キーマップの大文字/配列/入れ子を親が Runtime Proof で確認して採用。
+  非 Unix の ACL と symlink シナリオは残存として記録。
 
 - 2026-11-24 Object 文言/Unicode: 4 関数の型エラー文言を
   "expects a data object (including Error), array, or string." へ統一。
@@ -1919,8 +1952,8 @@ status: current
   契約が無く未確認。安全側の機能劣化であり、設計契約の確定が必要。
 - 2026-11-20 R4 指摘（rotation/LazyLock/corpus の修正時）: 2 件とも対応済み。
   rotate_provider_key の doc comment に「HTTP 経路へ未配線」を明記し、
-  AGENTS.md のクレート数も 21 に追随。once_cell / lazy_static は syntax.rs と
-  クレート Cargo.toml が scope 外で残存（workspace.dependencies 削除は未実施）。
+  AGENTS.md のクレート数も 21 に追随。once_cell は現役依存として維持、
+  lazy_static は未使用のため 2026-11-28 に workspace.dependencies から削除済み。
 - 2026-11-20 R4 残存（auth/llm/codemode の修正時、記録のみ）: キーローテーション
   は API のみ提供で server.rs の 401/429 検知・反映は未配線、再起動でプール消滅。
   CodeMode の同期 ToolHost では壁時計の完全強制不可（async 化が必要）。
