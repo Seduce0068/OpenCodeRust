@@ -2082,6 +2082,10 @@ async fn stream_message(
         resolve_provider_and_model(&state, req.model.as_deref(), config.model.as_deref(), None)?;
     drop(config);
 
+    // 開始／完了／切断を同じ ID で結合する。ID 以外の値はログへ出さない。
+    let request_id = new_prompt_request_id();
+    tracing::info!(session_id = %session_id, request_id = %request_id, "stream started");
+
     // `/prompt`（spawn_prompt_execution）と同じセッション単位ロックを、
     // セッション更新の前からストリーム完了まで保持する。OwnedMutexGuard を使う
     // のは、ガードを spawn 先へ 'static で移し、ハンドラがすぐ Sse を返せるようにするため。
@@ -2157,6 +2161,7 @@ async fn stream_message(
     let (tx, rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(128);
     let stream_state = state.clone();
     let stream_session_id = session_id.clone();
+    let stream_request_id = request_id.clone();
     let stream_msg_id = msg_id.clone();
     // /prompt と同じく、親の AbortHandle 登録をタスク本体より先に確定させる。
     let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2177,6 +2182,11 @@ async fn stream_message(
         let _ = start_rx.await;
         // ハンドラで取得したセッション単位ロックを完了まで保持する。
         let _run_guard = run_guard;
+        tracing::debug!(
+            session_id = %stream_session_id,
+            request_id = %stream_request_id,
+            "stream execution started"
+        );
         send_sse_event(
             &tx,
             "message_start",
@@ -2415,6 +2425,11 @@ async fn stream_message(
                 // クライアント切断を検知。`chat_stream` の future は select! により
                 // ドロップ済み。ここまでに受け取った final_text / pending_tool_calls を
                 // 正常経路と同じ finalize ヘルパで永続化してからリターンする。
+                tracing::info!(
+                    session_id = %stream_session_id,
+                    request_id = %stream_request_id,
+                    "stream disconnected"
+                );
                 finalize_stream_message(
                     &stream_state,
                     &stream_session_id,
@@ -2440,6 +2455,11 @@ async fn stream_message(
         )
         .await;
         set_session_run_status(&stream_state, &stream_session_id, SessionRunStatus::Idle).await;
+        tracing::info!(
+            session_id = %stream_session_id,
+            request_id = %stream_request_id,
+            "stream completed"
+        );
 
         send_sse_event(
             &tx,
@@ -2507,6 +2527,10 @@ async fn session_prompt(
         resolve_provider_and_model(&state, req.model.as_deref(), config.model.as_deref(), None)?;
     drop(config);
 
+    // 開始／実行完了を同じ ID で結合する。プロンプト本文や設定値は出さない。
+    let request_id = new_prompt_request_id();
+    tracing::info!(session_id = %id, request_id = %request_id, "session prompt started");
+
     let queue_request = QueuedPromptRequest {
         model: ProviderModel {
             provider_id: provider_id.clone(),
@@ -2517,13 +2541,17 @@ async fn session_prompt(
     };
     spawn_prompt_execution(
         state.clone(),
-        id.clone(),
+        PromptLogContext {
+            session_id: id.clone(),
+            request_id: request_id.clone(),
+        },
         prompt_text,
         queue_request,
         None,
         None,
         0,
     );
+    tracing::debug!(session_id = %id, request_id = %request_id, "session prompt dispatched");
 
     Ok(Json(serde_json::json!({
         "status": "started",
@@ -3162,13 +3190,18 @@ mod default_agent_resolution_tests {
 
 fn spawn_prompt_execution(
     task_state: Arc<ServerState>,
-    session_id: String,
+    log: PromptLogContext,
     prompt_text: String,
     request: QueuedPromptRequest,
     queue_id: Option<String>,
     message_id: Option<String>,
     retry_attempt: u32,
 ) {
+    let PromptLogContext {
+        session_id,
+        request_id,
+    } = log;
+    tracing::debug!(session_id = %session_id, request_id = %request_id, "prompt execution started");
     let task_variant = request.variant.clone();
     let task_agent = request.agent.clone();
     let task_model = request.model.model_id.clone();
@@ -3183,7 +3216,8 @@ fn spawn_prompt_execution(
         Err(error) => {
             // 生エラー（トークン値・パスを含み得る）はログへ出さない（R4）。
             let _ = &error;
-            tracing::error!(session_id = %session_id, "prompt provider unavailable");
+            tracing::error!(session_id = %session_id, request_id = %request_id, "prompt provider unavailable");
+            tracing::info!(session_id = %session_id, request_id = %request_id, "prompt execution stopped");
             if let (Some(queue_id), Some(repo)) =
                 (queue_id.as_deref(), task_state.input_repo.as_ref())
             {
@@ -3203,6 +3237,7 @@ fn spawn_prompt_execution(
     };
     let register_state = task_state.clone();
     let task_session_id = session_id.clone();
+    let task_request_id = request_id.clone();
     let registered_queue_id = queue_id.clone();
     // Drop 経路のキュー回収用フラグ。claim 成功後にのみ回収対象となり、
     // 通常の終端処理が済んだら finalized を立てて二重処理を防ぐ。
@@ -3630,6 +3665,7 @@ fn spawn_prompt_execution(
             queue_finalized.store(true, Ordering::Release);
             spawn_next_queued_prompt(task_state.clone(), session_id.clone());
         }
+        tracing::info!(session_id = %session_id, request_id = %task_request_id, "prompt execution completed");
     });
     if let Some(queue_id) = registered_queue_id {
         register_state.register_prompt_queue_id(task_session_id.clone(), queue_id);
@@ -3716,7 +3752,10 @@ fn spawn_next_queued_prompt_with_attempt(
         };
         spawn_prompt_execution(
             state,
-            session_id,
+            PromptLogContext {
+                session_id,
+                request_id: new_prompt_request_id(),
+            },
             input.prompt,
             request,
             Some(input.id),
@@ -4023,7 +4062,10 @@ async fn prompt_async(
         .map_err(|error| ApiError::InternalError(error.to_string()))?;
     spawn_prompt_execution(
         state.clone(),
-        id,
+        PromptLogContext {
+            session_id: id,
+            request_id: new_prompt_request_id(),
+        },
         message_text,
         request,
         Some(input.id.clone()),
@@ -4594,8 +4636,10 @@ fn config_routes() -> Router<Arc<ServerState>> {
 /// Matching is case-insensitive and ignores `-`/`_` separators so `apiKey`,
 /// `api_key`, `API-KEY` and `Authorization` are all covered by one check.
 fn normalize_config_key(key: &str) -> String {
+    // 書式制御文字を除く。除いた後にサニタイズされると `api<RLO>key` が
+    // `apikey` としてログに現れ、マスクをすり抜けた値が露出するため。
     key.chars()
-        .filter(|ch| *ch != '_' && *ch != '-')
+        .filter(|ch| *ch != '_' && *ch != '-' && !ch.is_control() && !is_format_control(*ch))
         .flat_map(char::to_lowercase)
         .collect()
 }
@@ -4638,8 +4682,13 @@ fn mask_nested_secrets(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, child) in map.iter_mut() {
-                if is_secret_key(key.as_str()) && child.as_str().is_some_and(|s| !s.is_empty()) {
-                    *child = serde_json::json!("***");
+                if is_secret_key(key.as_str()) {
+                    if child.as_str().is_some_and(|s| !s.is_empty()) {
+                        *child = serde_json::json!("***");
+                    } else {
+                        // 秘密キー配下が object / array の場合も値ベースでマスクする。
+                        mask_all_strings(child);
+                    }
                 } else {
                     mask_nested_secrets(child);
                 }
@@ -7235,6 +7284,82 @@ fn sanitize_log_field(value: &str, max_chars: usize) -> String {
         .collect()
 }
 
+/// `/log` の `extra` に記録する文字列の合計上限（旧実装の平坦化文字列と同値）。
+const LOG_EXTRA_MAX_CHARS: usize = 4096;
+
+/// 新しい prompt 実行の相関 ID。UUID のみを含み、本文・設定値・トークン・
+/// 生エラーは含まない。開始／完了／切断のログ行を同じ ID で結合する。
+fn new_prompt_request_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// `spawn_prompt_execution` へ渡すログ用相関情報。引数を 7 個に保つための
+/// 入れ物であり、キュー保存・wire 契約には一切影響しない。
+struct PromptLogContext {
+    session_id: String,
+    request_id: String,
+}
+
+/// JSON 値を再帰的にサニタイズする。文字列とオブジェクトキーから制御文字・
+/// Unicode 書式制御文字を除き、残り文字数予算内へ丸める（全体で
+/// [`LOG_EXTRA_MAX_CHARS`] 文字を超えないようにする）。
+fn sanitize_log_value(value: &mut serde_json::Value, budget: &mut usize) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (key, mut child) in entries {
+                let key = sanitize_log_field(&key, (*budget).min(256));
+                // キーと構造の区切り文字も予算に計上する。
+                *budget = budget.saturating_sub(key.chars().count() + 2);
+                sanitize_log_value(&mut child, budget);
+                map.insert(key, child);
+            }
+            *budget = budget.saturating_sub(2);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                *budget = budget.saturating_sub(1);
+                sanitize_log_value(item, budget);
+            }
+            *budget = budget.saturating_sub(2);
+        }
+        serde_json::Value::String(s) => {
+            let sanitized = sanitize_log_field(s, (*budget).min(LOG_EXTRA_MAX_CHARS));
+            *budget = budget.saturating_sub(sanitized.chars().count() + 2);
+            *s = sanitized;
+        }
+        // 数値・真偽・null も文字列表現の長さを予算に計上する。
+        other => {
+            let rendered = other.to_string();
+            *budget = budget.saturating_sub(rendered.chars().count());
+        }
+    }
+}
+
+/// `/log` の `extra` を構造化フィールドとして記録できる JSON 値へ正規化する。
+///
+/// `/config` と同じ秘密キーマスク（既知キー名と env / headers の任意キー）を
+/// 適用し、制御文字除去と文字数上限も [`sanitize_log_field`] と同じ基準を保つ。
+/// 文字列へ平坦化しないため、ネスト構造は tracing フィールド上でも維持される。
+fn sanitized_log_extra(extra: &HashMap<String, serde_json::Value>) -> serde_json::Value {
+    let mut value = serde_json::to_value(extra).unwrap_or(serde_json::Value::Null);
+    mask_nested_secrets(&mut value);
+    mask_arbitrary_key_maps(&mut value);
+    // 構造の区切り・JSON 引用によるオーバーヘッド分を先に差し引く。
+    let mut budget = LOG_EXTRA_MAX_CHARS.saturating_sub(64);
+    sanitize_log_value(&mut value, &mut budget);
+    // 数値配列や多数のキーは構造体のままでは予算を超えうるため、
+    // 最終的な表現も上限で丸める（秘密は既にマスク済み）。
+    let rendered = value.to_string();
+    if rendered.chars().count() > LOG_EXTRA_MAX_CHARS {
+        return serde_json::Value::String(sanitize_log_field(
+            &rendered,
+            LOG_EXTRA_MAX_CHARS.saturating_sub(16),
+        ));
+    }
+    value
+}
+
 async fn write_log(JsonBody(req): JsonBody<WriteLogRequest>) -> Result<Json<bool>> {
     let service = sanitize_log_field(&req.service, 64);
     let message = sanitize_log_field(&req.message, 4096);
@@ -7243,18 +7368,19 @@ async fn write_log(JsonBody(req): JsonBody<WriteLogRequest>) -> Result<Json<bool
             "service and message must not be empty".to_string(),
         ));
     }
-    let extra_str = req
+    let extra = req
         .extra
         .as_ref()
-        .map(|e| serde_json::to_string(e).unwrap_or_default())
-        .unwrap_or_default();
-    let extra_str = sanitize_log_field(&extra_str, 4096);
+        .map(sanitized_log_extra)
+        .unwrap_or(serde_json::Value::Null);
 
+    // extra は `%` で文字列化せず `?` で構造化フィールドとして記録する。
+    // 秘密情報は上流のマスク済み、制御文字・文字数も正規化済み。
     match req.level.as_str() {
-        "debug" => tracing::debug!(service = %service, extra = %extra_str, "{}", message),
-        "info" => tracing::info!(service = %service, extra = %extra_str, "{}", message),
-        "warn" => tracing::warn!(service = %service, extra = %extra_str, "{}", message),
-        "error" => tracing::error!(service = %service, extra = %extra_str, "{}", message),
+        "debug" => tracing::debug!(service = %service, extra = ?extra, "{}", message),
+        "info" => tracing::info!(service = %service, extra = ?extra, "{}", message),
+        "warn" => tracing::warn!(service = %service, extra = ?extra, "{}", message),
+        "error" => tracing::error!(service = %service, extra = ?extra, "{}", message),
         other => {
             return Err(ApiError::BadRequest(format!(
                 "invalid log level: '{}', expected one of: debug, info, warn, error",
@@ -8680,6 +8806,167 @@ mod mapping_tests {
                 "a secret leaked into the response: {secret}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod log_observability_tests {
+    use super::*;
+    use std::fmt::Write as _;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<String>>);
+
+    impl LogBuffer {
+        fn text(&self) -> String {
+            self.0.lock().expect("log buffer lock").clone()
+        }
+    }
+
+    struct CaptureVisitor(LogBuffer);
+
+    impl Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let mut guard = self.0 .0.lock().expect("log buffer lock");
+            let buffer: &mut String = &mut guard;
+            let _ = write!(buffer, "{}={:?} ", field.name(), value);
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            let mut guard = self.0 .0.lock().expect("log buffer lock");
+            let buffer: &mut String = &mut guard;
+            let _ = write!(buffer, "{}={} ", field.name(), value);
+        }
+    }
+
+    struct CaptureSubscriber(LogBuffer);
+
+    impl Subscriber for CaptureSubscriber {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::INFO
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut CaptureVisitor(self.0.clone()));
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// `extra` が平坦な JSON 文字列ではなく構造化フィールドとして残り、
+    /// 秘密ダミー値がログへ出ないことを固定する。
+    #[tokio::test]
+    async fn write_log_extra_is_structured_and_masks_secrets() {
+        let request = WriteLogRequest {
+            service: "dummy-service".to_owned(),
+            level: "info".to_owned(),
+            message: "structured extra".to_owned(),
+            extra: Some(HashMap::from([
+                ("api_key".to_owned(), serde_json::json!("dummy-log-secret")),
+                (
+                    "nested".to_owned(),
+                    serde_json::json!({"count": 7, "keep": "visible"}),
+                ),
+                (
+                    "env".to_owned(),
+                    serde_json::json!({"GITHUB_TOKEN": "dummy-env-secret"}),
+                ),
+            ])),
+        };
+        let buffer = LogBuffer::default();
+        let _guard = tracing::subscriber::set_default(CaptureSubscriber(buffer.clone()));
+        assert!(write_log(JsonBody(request)).await.is_ok());
+
+        let text = buffer.text();
+        assert!(
+            text.contains("extra=Object "),
+            "extra must stay structured: {text}"
+        );
+        assert!(
+            text.contains("String(\"***\")"),
+            "secret keys must be masked: {text}"
+        );
+        assert!(
+            text.contains("String(\"visible\")") && text.contains("Number(7)"),
+            "nested non-secret values must stay intact: {text}"
+        );
+        for forbidden in ["dummy-log-secret", "dummy-env-secret", "extra=\""] {
+            assert!(!text.contains(forbidden), "log leaked {forbidden}: {text}");
+        }
+    }
+
+    #[test]
+    fn sanitized_log_extra_bounds_length_and_control_chars() {
+        let long = "a".repeat(LOG_EXTRA_MAX_CHARS + 500);
+        let extra = HashMap::from([(
+            "payload".to_owned(),
+            serde_json::json!({"text": format!("line1\nline2\u{202E}{long}")}),
+        )]);
+        let value = sanitized_log_extra(&extra);
+        let text = value["payload"]["text"]
+            .as_str()
+            .expect("string value must survive");
+        assert!(text.starts_with("line1line2"));
+        assert!(!text.contains('\n'));
+        assert!(!text.contains('\u{202E}'));
+        assert!(text.chars().count() <= LOG_EXTRA_MAX_CHARS);
+    }
+
+    #[test]
+    fn sanitized_log_extra_masks_control_char_keys_and_caps_all_nodes() {
+        let extra = HashMap::from([
+            (
+                "api\u{202E}key".to_owned(),
+                serde_json::json!("dummy-format-control-secret"),
+            ),
+            (
+                "nested".to_owned(),
+                serde_json::json!({"secret": {"value": "dummy-nested-secret"}}),
+            ),
+            (
+                "numbers".to_owned(),
+                serde_json::json!((1..5000).collect::<Vec<u32>>()),
+            ),
+        ]);
+        let value = sanitized_log_extra(&extra);
+        let rendered = value.to_string();
+        for forbidden in [
+            "dummy-format-control-secret",
+            "dummy-nested-secret",
+            "\u{202E}",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "log leaked {forbidden}: {rendered}"
+            );
+        }
+        assert!(
+            rendered.chars().count() <= LOG_EXTRA_MAX_CHARS,
+            "oversized extra must be capped: {} chars",
+            rendered.chars().count()
+        );
+    }
+
+    /// 不正 level の 400 は構造化変更後も不変。
+    #[tokio::test]
+    async fn write_log_still_rejects_invalid_level() {
+        let request = WriteLogRequest {
+            service: "dummy-service".to_owned(),
+            level: "trace".to_owned(),
+            message: "invalid level".to_owned(),
+            extra: None,
+        };
+        assert!(matches!(
+            write_log(JsonBody(request)).await,
+            Err(ApiError::BadRequest(_))
+        ));
     }
 }
 
@@ -10674,6 +10961,60 @@ mod api_alias_tests {
             "request query value must not leak into response"
         );
 
+        server.abort();
+    }
+
+    /// ADR-0009 / MAPPING.md の実測どおり、登録済みの `/experimental/generate` は
+    /// 501、未登録サブパスは 404 を返す境界を実ルータ経由で固定する。
+    #[tokio::test]
+    async fn experimental_generate_returns_501_through_router() {
+        let (addr, server) = spawn_test_server().await;
+        for path in ["/experimental/generate", "/api/experimental/generate"] {
+            let (status, body) =
+                http_request_with_body(addr, "POST", path, "application/json", "{}").await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "POST {path}");
+            let value: serde_json::Value = serde_json::from_str(&body)
+                .unwrap_or_else(|err| panic!("POST {path} body must be JSON: {err}: {body}"));
+            assert_eq!(
+                value["error"]["type"], "not_implemented",
+                "POST {path}: {body}"
+            );
+            // 汎用 not_implemented ではなく experimental 側の固定文言を要求する。
+            assert!(
+                value["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Experimental endpoint"),
+                "POST {path}: {body}"
+            );
+            assert!(
+                value.get("status").is_none(),
+                "placeholder `accepted` status must not be reported: {body}"
+            );
+        }
+        server.abort();
+    }
+
+    /// `/experimental/generate/{text,image,decisions}` は登録されておらず、
+    /// 既存の 404 JSON envelope に落ちることを `/api` エイリアスでも固定する。
+    #[tokio::test]
+    async fn experimental_generate_subpaths_are_unregistered_404() {
+        let (addr, server) = spawn_test_server().await;
+        for subpath in ["text", "image", "decisions"] {
+            for prefix in ["/experimental", "/api/experimental"] {
+                let path = format!("{prefix}/generate/{subpath}");
+                let (status, body) = http_get(addr, &path).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "GET {path}");
+                let value: serde_json::Value = serde_json::from_str(&body)
+                    .unwrap_or_else(|err| panic!("GET {path} body must be JSON: {err}: {body}"));
+                assert_eq!(value["error"]["type"], "not_found", "GET {path}: {body}");
+                assert_eq!(value["error"]["message"], "Not found", "GET {path}: {body}");
+                assert!(
+                    !body.contains(subpath),
+                    "request path must not leak into body: {body}"
+                );
+            }
+        }
         server.abort();
     }
 }
