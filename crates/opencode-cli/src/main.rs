@@ -583,6 +583,78 @@ mod host_port_format_tests {
     }
 }
 
+#[cfg(test)]
+mod bind_auth_guard_tests {
+    use super::*;
+
+    /// 全インターフェース bind + 認証無効は起動を拒否すること。
+    /// 表記ゆれ（`::` / `[::]` / 完全形式 IPv6）も同じ扱いにする。
+    #[test]
+    fn rejects_unspecified_bind_when_auth_disabled() {
+        for host in ["0.0.0.0", "::", "[::]", "0:0:0:0:0:0:0:0"] {
+            let err = ensure_auth_for_bind(host, true)
+                .expect_err(&format!("unspecified bind {host:?} must be rejected"));
+            let message = err.to_string();
+            assert!(
+                message.contains("loopback"),
+                "message must tell the operator to bind loopback: {message}"
+            );
+            assert!(
+                message.contains("OPENCODE_NO_AUTH"),
+                "message must identify the auth switch: {message}"
+            );
+            assert!(
+                message.contains(host),
+                "message must include the offending bind host {host:?}: {message}"
+            );
+        }
+    }
+
+    /// mDNS は loopback 指定を 0.0.0.0 へ広げるため、認証無効なら拒否されること。
+    #[test]
+    fn rejects_mdns_promoted_bind_when_auth_disabled() {
+        let bind_host = effective_bind_host("127.0.0.1", true);
+        assert_eq!(bind_host, "0.0.0.0");
+        assert!(
+            ensure_auth_for_bind(&bind_host, true).is_err(),
+            "mDNS LAN exposure with auth disabled must be rejected"
+        );
+        assert_eq!(effective_bind_host("127.0.0.1", false), "127.0.0.1");
+    }
+
+    /// loopback bind なら認証無効でも起動できること。
+    #[test]
+    fn allows_loopback_bind_when_auth_disabled() {
+        for host in ["127.0.0.1", "::1", "[::1]", "localhost"] {
+            assert!(
+                ensure_auth_for_bind(host, true).is_ok(),
+                "loopback bind {host:?} must be allowed without auth"
+            );
+        }
+    }
+
+    /// 認証有効なら全インターフェース bind を拒否しないこと（既存挙動の維持）。
+    #[test]
+    fn allows_unspecified_bind_when_auth_enabled() {
+        for host in ["0.0.0.0", "::", "[::]"] {
+            assert!(
+                ensure_auth_for_bind(host, false).is_ok(),
+                "unspecified bind {host:?} must be allowed with auth enabled"
+            );
+        }
+    }
+
+    /// 明示的な LAN アドレスは本ガードの対象外（仕様どおり unspecified のみ拒否）。
+    #[test]
+    fn explicit_lan_address_is_not_unspecified() {
+        assert!(!is_unspecified_bind_host("192.168.1.10"));
+        assert!(!is_unspecified_bind_host("2001:db8::1"));
+        assert!(!is_unspecified_bind_host("localhost"));
+        assert!(is_unspecified_bind_host("0.0.0.0"));
+        assert!(is_unspecified_bind_host("::"));
+    }
+}
+
 /// CLI で明示指定されたサーバ起動オプションのみを保持する。
 /// 未指定（`None` / 空ベクタ）は `config.server.*` を採用する。
 #[derive(Debug, Default)]
@@ -2223,17 +2295,15 @@ async fn run_tui(
     } else {
         // ローカルサーバ起動直前に config.server.* を読み、明示指定のみ上書きする。
         let runtime = server_runtime_from_cli(overrides);
-        let bind_host = if runtime.mdns && runtime.hostname == "127.0.0.1" {
-            "0.0.0.0".to_string()
-        } else {
-            runtime.hostname.clone()
-        };
+        let bind_host = effective_bind_host(&runtime.hostname, runtime.mdns);
         let client_host = client_host_for_bind(&bind_host, "127.0.0.1");
         let bind_port = if runtime.port == 0 {
             3000
         } else {
             runtime.port
         };
+        // 認証無効のまま全インターフェースへ公開する組合せは起動前に拒否する。
+        ensure_auth_for_bind(&bind_host, auth_disabled_from_env())?;
         let addr: SocketAddr = format_host_port(&bind_host, bind_port).parse()?;
         let server_url = format_http_url(&client_host, bind_port);
         // TUI のローカルサーバは run_server_command を通らず
@@ -3857,9 +3927,14 @@ const AUTH_ENABLED_NOTICE: &str = concat!(
     "Authentication state is fixed at startup; environment variable changes are not applied at runtime."
 );
 
-/// 現在の `OPENCODE_NO_AUTH` を fail-closed で判定し、表示する通知文言を返す。
+/// 現在の `OPENCODE_NO_AUTH` を fail-closed で判定し、認証が無効か返す。
+fn auth_disabled_from_env() -> bool {
+    parse_no_auth(std::env::var("OPENCODE_NO_AUTH").ok().as_deref())
+}
+
+/// 現在の認証状態に対応する通知文言を返す。
 fn auth_status_notice() -> &'static str {
-    if parse_no_auth(std::env::var("OPENCODE_NO_AUTH").ok().as_deref()) {
+    if auth_disabled_from_env() {
         AUTH_DISABLED_NOTICE
     } else {
         AUTH_ENABLED_NOTICE
@@ -3882,20 +3957,19 @@ fn emit_auth_status_notice() {
 
 /// 実効値を使って HTTP サーバを起動する（serve / web / acp の共通経路）。
 async fn run_http_server(mode: &str, runtime: ServerRuntimeConfig) -> anyhow::Result<()> {
-    // 認証状態の通知は CLI 側で 1 回だけ出す（server 側は警告を出さない）。
-    // 判定は server の parse_no_auth と同一（fail-closed）。
-    emit_auth_status_notice();
-
-    let bind_host = if runtime.mdns && runtime.hostname == "127.0.0.1" {
-        "0.0.0.0".to_string()
-    } else {
-        runtime.hostname
-    };
+    let bind_host = effective_bind_host(&runtime.hostname, runtime.mdns);
     let bind_port = if runtime.port == 0 {
         3000
     } else {
         runtime.port
     };
+    // 認証無効のまま全インターフェースへ公開する組合せは起動前に拒否する。
+    ensure_auth_for_bind(&bind_host, auth_disabled_from_env())?;
+
+    // 認証状態の通知は CLI 側で 1 回だけ出す（server 側は警告を出さない）。
+    // 判定は server の parse_no_auth と同一（fail-closed）。
+    emit_auth_status_notice();
+
     opencode_server::set_cors_whitelist(runtime.cors);
     let _mdns_publisher =
         start_mdns_publisher_if_needed(runtime.mdns, &bind_host, bind_port, &runtime.mdns_domain);
@@ -3965,6 +4039,10 @@ async fn run_acp_command(overrides: ServerCliOverrides, cwd: PathBuf) -> anyhow:
 
     // cwd 切り替え後に解決し、外部 bridge と HTTP フォールバックで同じ値を使う。
     let runtime = server_runtime_from_cli(overrides);
+    // 外部 bridge は OPENCODE_NO_AUTH を継承して起動するため、
+    // 全インターフェース公開 + 認証無効の組合せはここでも拒否する。
+    let bind_host = effective_bind_host(&runtime.hostname, runtime.mdns);
+    ensure_auth_for_bind(&bind_host, auth_disabled_from_env())?;
     if try_run_external_acp_bridge(
         runtime.port,
         &runtime.hostname,
@@ -3989,6 +4067,46 @@ fn is_loopback_host(host: &str) -> bool {
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
     matches!(normalized, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// mDNS 有効時に loopback 指定を LAN 公開用の unspecified アドレスへ広げる。
+///
+/// `run_http_server` と `run_tui` で同じ規則を使うため関数化する。
+fn effective_bind_host(hostname: &str, mdns: bool) -> String {
+    if mdns && hostname == "127.0.0.1" {
+        "0.0.0.0".to_string()
+    } else {
+        hostname.to_string()
+    }
+}
+
+/// 全インターフェース（`0.0.0.0` / `::` / `[::]` など）への bind かどうか。
+///
+/// 表記ゆれを吸収するため、角括弧を外したうえで `IpAddr` として解釈し、
+/// `is_unspecified()` に委ねる。ホスト名（`localhost` 等）は false。
+fn is_unspecified_bind_host(host: &str) -> bool {
+    let normalized = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    normalized
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified())
+}
+
+/// 認証無効のまま全インターフェースへ bind することを拒否する（起動時フェイルクローズ）。
+///
+/// `0.0.0.0` / `::` は LAN 上の任意ホストから到達できるため、認証無効と組み合わせると
+/// 誰でもサーバを操作できてしまう。loopback へ bind するか認証を有効にするまで起動しない。
+fn ensure_auth_for_bind(bind_host: &str, auth_disabled: bool) -> anyhow::Result<()> {
+    if auth_disabled && is_unspecified_bind_host(bind_host) {
+        anyhow::bail!(
+            "Refusing to start: authentication is disabled (OPENCODE_NO_AUTH) but the server binds to \
+             {bind_host} (all network interfaces), which exposes it to the LAN. \
+             Bind to loopback (--hostname 127.0.0.1 or ::1) or enable authentication by unsetting OPENCODE_NO_AUTH."
+        );
+    }
+    Ok(())
 }
 
 /// bind 用 unspecified アドレスを、接続用の loopback host へ正規化する（R4）。
