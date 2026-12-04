@@ -492,6 +492,38 @@ pub(crate) fn sync_custom_fetch_proxy(
     }
 }
 
+/// セッションスナップショット永続化の結果サマリ。
+///
+/// `total` 件のうち `failed` 件が保存できなかったことを表す。失敗した
+/// セッションの識別子やエラー本文は保持しない（パス・会話本文の漏洩防止）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionSyncReport {
+    pub total: usize,
+    pub failed: usize,
+}
+
+impl SessionSyncReport {
+    /// 保存対象が存在し、そのすべてが失敗したか。
+    pub fn all_failed(&self) -> bool {
+        self.total > 0 && self.failed >= self.total
+    }
+}
+
+/// `DatabaseError` をログ用の固定語彙へ落とす。
+///
+/// `QueryError` / `TransactionError` の本文には SQL やパスが含まれ得るため、
+/// バリアント名だけを返す。
+fn database_error_kind(error: &opencode_storage::DatabaseError) -> &'static str {
+    use opencode_storage::DatabaseError;
+    match error {
+        DatabaseError::ConnectionError(_) => "connection",
+        DatabaseError::MigrationError(_) => "migration",
+        DatabaseError::QueryError(_) => "query",
+        DatabaseError::TransactionError(_) => "transaction",
+        DatabaseError::CorruptData(_) => "corrupt_data",
+    }
+}
+
 pub struct ServerState {
     /// `SessionManager` を所有する。`ServerState` の生成/破棄にそのまま追従し、
     /// 破棄時は `SessionManager::drop` が plugin hook ハンドルを自動 abort する
@@ -566,6 +598,15 @@ impl ServerState {
     #[cfg(test)]
     pub(crate) fn set_input_repo_for_test(&mut self, repo: InputRepository) {
         self.input_repo = Some(repo);
+    }
+
+    /// テスト専用: 永続化 writer を差し込む。
+    ///
+    /// 失敗注入（プール close・主キー衝突）のため、routes 側の回帰テストから
+    /// `session_persistence` を直接設定できるようにする。
+    #[cfg(test)]
+    pub(crate) fn set_session_persistence_for_test(&mut self, persistence: SessionPersistence) {
+        self.session_persistence = Some(persistence);
     }
 
     pub fn new() -> Self {
@@ -1016,15 +1057,41 @@ impl ServerState {
     /// 物理削除していたが、複数 `ServerState` が同一 DB を指す構成では他
     /// インスタンスが未ロードのセッションまで消していた。sync は削除を行わず、
     /// 物理削除は明示的な `delete_session_from_storage` に委譲する。
+    ///
+    /// 1 件でも失敗した場合に `Err` を返す後方互換の入口。件数が必要な呼び出し元
+    /// （HTTP ハンドラ）は [`Self::sync_sessions_to_storage_report`] を使う。
     pub async fn sync_sessions_to_storage(&self) -> anyhow::Result<()> {
+        let report = self.sync_sessions_to_storage_report().await;
+        if report.failed > 0 {
+            anyhow::bail!(
+                "failed to persist {} of {} session(s)",
+                report.failed,
+                report.total
+            );
+        }
+        Ok(())
+    }
+
+    /// スナップショット全体を永続化し、成功・失敗の件数を返す。
+    ///
+    /// 1 件の失敗で残りを打ち切ると、無関係なセッションまで未保存のまま
+    /// 「部分成功」が不可視になる。全件を試行したうえで失敗数を返し、
+    /// 呼び出し側が全件失敗（5xx）と部分失敗（警告ログ）を区別できるようにする。
+    ///
+    /// 失敗ログには件数と `DatabaseError` の種別だけを残し、セッション ID・
+    /// 保存先パス・会話本文は含めない。
+    pub async fn sync_sessions_to_storage_report(&self) -> SessionSyncReport {
         let Some(persistence) = &self.session_persistence else {
-            return Ok(());
+            return SessionSyncReport::default();
         };
 
         let snapshot: Vec<opencode_session::Session> = {
             let manager = self.sessions.lock().await;
             manager.list().into_iter().cloned().collect()
         };
+
+        let total = snapshot.len();
+        let mut failed = 0usize;
 
         for session in snapshot {
             // serde_json 往復では usage / metadata / synthetic / ignored が落ち、
@@ -1042,12 +1109,24 @@ impl ServerState {
             // セッションの存在確認・update/create・メッセージの DELETE+INSERT を
             // 単一トランザクションで実行する。途中失敗でセッションだけ更新され、
             // メッセージが欠損する不整合を防ぐ (H-10 / 本タスク)。
-            persistence
+            if let Err(error) = persistence
                 .upsert_session_with_messages(&stored_session, &messages)
-                .await?;
+                .await
+            {
+                failed += 1;
+                // `DatabaseError::QueryError` などの本文には SQL / パスが含まれ得るため
+                // 種別だけを残す。セッション ID も出さない。
+                tracing::warn!(
+                    event = "session_persist_failure",
+                    error_kind = database_error_kind(&error),
+                    failed,
+                    total,
+                    "failed to persist a session snapshot"
+                );
+            }
         }
 
-        Ok(())
+        SessionSyncReport { total, failed }
     }
 
     /// 明示的なセッション削除に伴う永続ストレージの物理削除。

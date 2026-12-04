@@ -491,15 +491,32 @@ fn session_to_info(session: &opencode_session::Session) -> SessionInfo {
     }
 }
 
-async fn persist_sessions_if_enabled(state: &Arc<ServerState>) {
-    if let Err(err) = state.sync_sessions_to_storage().await {
-        // 生の anyhow::Error を `{}` で出すと DB パスやトークン値がログへ漏れる。
-        // 共通ヘルパで相関 ID を払い出し、redact 済みの構造化フィールドだけを残す。
-        // クライアント伝播は API 契約を壊さないため行わない（方針は report 参照）。
-        let _correlation_id = crate::error::log_error_with_correlation_id(
-            "session sync to storage",
-            "session_sync_failure",
-            &crate::error::redact_sensitive_detail(&err.to_string()),
+/// セッションスナップショットを永続化し、結果を HTTP 応答へ反映する。
+///
+/// 全件失敗は [`ApiError::InternalError`]（5xx）で返す。1 件でも保存できた
+/// 部分失敗は、変更自体はメモリ上で成立しているため 200 を維持しつつ、
+/// [`ServerState::sync_sessions_to_storage_report`] が失敗件数を構造化ログへ残す
+/// （セッション ID・パス・会話本文は含めない）。
+async fn persist_sessions_if_enabled(state: &Arc<ServerState>) -> Result<()> {
+    let report = state.sync_sessions_to_storage_report().await;
+    if report.all_failed() {
+        return Err(ApiError::InternalError(format!(
+            "session persistence failed for {}/{} session(s)",
+            report.failed, report.total
+        )));
+    }
+    Ok(())
+}
+
+/// SSE やバックグラウンドタスクのように、応答済みで 5xx を返せない経路向け。
+///
+/// 失敗はログのみで通知する。`ApiError` の文言は件数だけを含み、内部詳細は
+/// 保持しない。
+async fn persist_sessions_best_effort(state: &Arc<ServerState>) {
+    if persist_sessions_if_enabled(state).await.is_err() {
+        tracing::error!(
+            event = "session_persist_failure",
+            "session persistence failed after the response was finalized"
         );
     }
 }
@@ -666,7 +683,7 @@ async fn create_session(
     } else {
         state.sessions.lock().await.create("default", directory)
     };
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(session_to_info(&session)))
 }
 
@@ -739,7 +756,7 @@ async fn delete_session(
             "failed to delete session from storage after explicit deletion"
         );
     }
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     // TUI の session.deleted 待機（cleanup）を満たすため、削除完了を SSE で配信する。
     // ペイロードは forward_server_event が読む "sessionID" キーに合わせる。
     state.broadcast(
@@ -854,7 +871,7 @@ async fn fork_session(
         .await
         .fork(&id, req.message_id.as_deref())
         .ok_or(ApiError::SessionNotFound(id))?;
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(session_to_info(&forked)))
 }
 
@@ -868,7 +885,7 @@ async fn share_session(
         .share(&id, share_url.clone())
         .ok_or_else(|| ApiError::SessionNotFound(id.clone()))?;
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(SessionShareInfo { url: share_url }))
 }
 
@@ -881,7 +898,7 @@ async fn unshare_session(
         .unshare(&id)
         .ok_or_else(|| ApiError::SessionNotFound(id.clone()))?;
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(serde_json::json!({ "unshared": true })))
 }
 
@@ -908,7 +925,7 @@ async fn archive_session(
         session_to_info(&updated)
     };
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(info))
 }
 
@@ -1018,7 +1035,7 @@ async fn set_session_title(
     session.set_title(&req.title);
     let info = session_to_info(session);
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(info))
 }
 
@@ -1040,7 +1057,7 @@ async fn set_session_permission(
         .ok_or_else(|| ApiError::SessionNotFound(id.clone()))?;
     let info = session_to_info(&updated);
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(info))
 }
 
@@ -1088,7 +1105,7 @@ async fn set_session_summary(
         .ok_or_else(|| ApiError::SessionNotFound(id.clone()))?;
     let info = session_to_info(&updated);
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(info))
 }
 
@@ -1119,7 +1136,7 @@ async fn session_revert(
         .ok_or_else(|| ApiError::SessionNotFound(id.clone()))?;
     let info = session_to_info(&updated);
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(info))
 }
 
@@ -1133,7 +1150,7 @@ async fn clear_session_revert(
         .ok_or_else(|| ApiError::SessionNotFound(id.clone()))?;
     let info = session_to_info(&updated);
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(info))
 }
 
@@ -1148,7 +1165,7 @@ async fn start_compaction(
     session.start_compacting();
     let info = session_to_info(session);
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(info))
 }
 
@@ -1575,7 +1592,7 @@ async fn send_message(
     let assistant_msg = session.add_assistant_message();
     let info = message_to_info(&session_id, assistant_msg);
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(info))
 }
 
@@ -1626,7 +1643,7 @@ async fn delete_message(
         return Err(ApiError::NotFound(format!("Message not found: {}", msg_id)));
     }
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
@@ -1770,7 +1787,7 @@ async fn add_message_part(
     if let Some(existing_id) = duplicate_id {
         drop(sessions);
         // 初回永続化が失敗していた場合でも、再送時に回復する機会を残す（R4）。
-        persist_sessions_if_enabled(&state).await;
+        persist_sessions_if_enabled(&state).await?;
         return Ok(Json(serde_json::json!({
             "added": false,
             "session_id": session_id,
@@ -1783,7 +1800,7 @@ async fn add_message_part(
     message.parts.push(part);
     session.touch();
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
 
     Ok(Json(serde_json::json!({
         "added": true,
@@ -1976,7 +1993,7 @@ async fn delete_part(
     }
     session.touch();
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
 
     Ok(Json(serde_json::json!({
         "deleted": true,
@@ -2068,7 +2085,7 @@ async fn finalize_stream_message(
             session.touch();
         }
     }
-    persist_sessions_if_enabled(state).await;
+    persist_sessions_best_effort(state).await;
 }
 
 async fn stream_message(
@@ -3340,7 +3357,7 @@ fn spawn_prompt_execution(
         } else {
             message_id
         };
-        persist_sessions_if_enabled(&task_state).await;
+        persist_sessions_best_effort(&task_state).await;
         set_session_run_status(&task_state, &session_id, SessionRunStatus::Busy).await;
 
         if let Some(variant) = task_variant.as_deref() {
@@ -3643,7 +3660,7 @@ fn spawn_prompt_execution(
             .to_string(),
         );
         set_session_run_status(&task_state, &session_id, SessionRunStatus::Idle).await;
-        persist_sessions_if_enabled(&task_state).await;
+        persist_sessions_best_effort(&task_state).await;
         if let Some(queue_id) = queue_id.as_deref() {
             if let Some(input_repo) = task_state.input_repo.as_ref() {
                 if result.is_ok() {
@@ -3895,7 +3912,7 @@ async fn update_session(
     }
     let info = session_to_info(session);
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
     Ok(Json(info))
 }
 
@@ -3958,7 +3975,7 @@ async fn update_part(
     };
     session.touch();
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
 
     Ok(Json(serde_json::json!({
         "updated": true,
@@ -4163,7 +4180,7 @@ async fn execute_command(
         .unwrap_or_default();
     sessions.publish_command_executed(&req.command, &id, arguments, &assistant_id);
     drop(sessions);
-    persist_sessions_if_enabled(&state).await;
+    persist_sessions_if_enabled(&state).await?;
 
     Ok(Json(serde_json::json!({
         "executed": true,
@@ -9272,7 +9289,10 @@ mod stream_message_serialization_tests {
         let helper = source_fn_body(source, "async fn finalize_stream_message(");
         assert!(helper.contains("add_text(final_text)"), "{helper}");
         assert!(helper.contains("add_tool_call"), "{helper}");
-        assert!(helper.contains("persist_sessions_if_enabled"), "{helper}");
+        assert!(
+            helper.contains("persist_sessions_best_effort"),
+            "finalize must still flush sessions: {helper}"
+        );
     }
 }
 
@@ -13142,5 +13162,184 @@ mod extractor_rejection_tests {
             !source.contains(plain_query),
             "no handler may keep the plain axum::Query extractor"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_persist_failure_tests {
+    use super::*;
+    use opencode_storage::repository::SessionPersistence;
+    use std::fmt::Write as _;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<String>>);
+
+    impl LogBuffer {
+        fn text(&self) -> String {
+            self.0.lock().expect("log buffer lock").clone()
+        }
+    }
+
+    struct CaptureVisitor(LogBuffer);
+
+    impl Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let mut guard = self.0 .0.lock().expect("log buffer lock");
+            let buffer: &mut String = &mut guard;
+            let _ = write!(buffer, "{}={:?} ", field.name(), value);
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            let mut guard = self.0 .0.lock().expect("log buffer lock");
+            let buffer: &mut String = &mut guard;
+            let _ = write!(buffer, "{}={} ", field.name(), value);
+        }
+    }
+
+    struct CaptureSubscriber(LogBuffer);
+
+    impl Subscriber for CaptureSubscriber {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::INFO
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut CaptureVisitor(self.0.clone()));
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    async fn response_body(resp: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("response body must be readable");
+        serde_json::from_slice(&bytes).expect("response body must be json")
+    }
+
+    fn state_with_persistence(persistence: SessionPersistence) -> Arc<ServerState> {
+        let mut state = ServerState::new();
+        state.set_session_persistence_for_test(persistence);
+        Arc::new(state)
+    }
+
+    fn archive_request() -> JsonBody<ArchiveSessionRequest> {
+        JsonBody(ArchiveSessionRequest {
+            archive: Some(true),
+        })
+    }
+
+    /// 永続化が全件失敗したら 5xx を返し、内部パス・セッション ID・
+    /// 会話本文をレスポンスへ載せないこと。
+    #[tokio::test]
+    async fn persist_failure_returns_500_without_internal_details() {
+        let db = opencode_storage::Database::in_memory()
+            .await
+            .expect("in-memory database initializes");
+        let pool = db.pool().clone();
+        let state = state_with_persistence(SessionPersistence::new(pool.clone()));
+        let session_id = {
+            let mut sessions = state.sessions.lock().await;
+            sessions.create("default", ".").id
+        };
+
+        // DB 停止を模擬: 全クエリを失敗させ、永続化を全件失敗にする。
+        pool.close().await;
+
+        let error = archive_session(
+            State(state.clone()),
+            Path(session_id.clone()),
+            archive_request(),
+        )
+        .await
+        .expect_err("all-failed persistence must surface as an error");
+
+        assert!(
+            matches!(error, ApiError::InternalError(_)),
+            "persistence failure must map to InternalError: {error:?}"
+        );
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let body = response_body(response).await;
+        assert_eq!(body["error"]["message"], "Internal server error");
+        assert_eq!(body["error"]["type"], "internal_error");
+        assert!(
+            body["error"]["correlation_id"].as_str().is_some(),
+            "5xx must expose a correlation id: {body}"
+        );
+
+        let wire = body.to_string();
+        for leaked in [session_id.as_str(), "sqlite", "opencode.db", "database"] {
+            assert!(
+                !wire.contains(leaked),
+                "error body leaked internal detail '{leaked}': {wire}"
+            );
+        }
+    }
+
+    /// 部分失敗（複数件中 1 件だけ保存失敗）を黙って成功扱いにせず、
+    /// 失敗件数を秘密を含まない構造化ログで可視化すること。
+    #[tokio::test]
+    async fn partial_persist_failure_is_logged_with_counts() {
+        let db = opencode_storage::Database::in_memory()
+            .await
+            .expect("in-memory database initializes");
+        let state = state_with_persistence(SessionPersistence::new(db.pool().clone()));
+
+        // 2 セッションに同一の message ID を持たせ、2 件目で主キー衝突を起こす。
+        // 1 件目は保存でき、2 件目だけ失敗する決定的な部分失敗になる。
+        let session_id = {
+            let mut sessions = state.sessions.lock().await;
+            let session_id = sessions.create("default", ".").id;
+            let other_id = sessions.create("default", ".").id;
+            for id in [&session_id, &other_id] {
+                let session = sessions.get_mut(id).expect("session must exist");
+                session.add_user_message("partial failure probe").id = "msg_shared_id".to_string();
+            }
+            session_id
+        };
+
+        let buffer = LogBuffer::default();
+        let response = {
+            let _guard = tracing::subscriber::set_default(CaptureSubscriber(buffer.clone()));
+            archive_session(
+                State(state.clone()),
+                Path(session_id.clone()),
+                archive_request(),
+            )
+            .await
+        };
+        assert!(
+            response.is_ok(),
+            "partial failure must keep the request successful: {response:?}"
+        );
+
+        let text = buffer.text();
+        assert!(
+            text.contains("event=session_persist_failure"),
+            "partial failure must be observable: {text}"
+        );
+        assert!(
+            text.contains("failed=1") && text.contains("total=2"),
+            "failure counts must be logged: {text}"
+        );
+        for forbidden in [
+            session_id.as_str(),
+            "msg_shared_id",
+            "partial failure probe",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "log leaked internal detail '{forbidden}': {text}"
+            );
+        }
     }
 }
