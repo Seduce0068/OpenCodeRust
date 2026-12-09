@@ -2137,6 +2137,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac",
+ "http",
  "once_cell",
  "regex",
  "reqwest",
