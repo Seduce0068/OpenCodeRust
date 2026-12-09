@@ -88,6 +88,9 @@ dirs = "7"
 async-trait = "0.1"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+# http 1.6 rejects non-ASCII header values; OpenRouter's obs-text compatibility
+# test requires the 1.5 behavior until header construction is migrated.
+http = "=1.5.0"
 reqwest-eventsource = "0.6"
 tokio-stream = "0.1"
 tokio-util = "0.7"
