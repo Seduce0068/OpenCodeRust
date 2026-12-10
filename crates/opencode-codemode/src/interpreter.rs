@@ -1077,9 +1077,13 @@ impl<'a> Interpreter<'a> {
             Expression::BooleanLiteral(literal) => Ok(Value::Boolean(literal.value)),
             Expression::NullLiteral(_) => Ok(Value::Null),
             Expression::NumericLiteral(literal) => Ok(Value::Number(literal.value)),
-            Expression::StringLiteral(literal) => {
-                Ok(Value::String(literal.value.as_str().to_owned()))
-            }
+            Expression::StringLiteral(literal) => Ok(Value::String(
+                literal
+                    .value
+                    .chars()
+                    .map(|c| c.to_char().unwrap_or('\u{FFFD}'))
+                    .collect(),
+            )),
             Expression::BigIntLiteral(_) => Err(RuntimeError::unsupported(
                 "BigIntLiteral",
                 expression.span(),
@@ -1094,7 +1098,12 @@ impl<'a> Interpreter<'a> {
                 let mut output = String::new();
                 for (index, quasi) in literal.quasis.iter().enumerate() {
                     if let Some(cooked) = &quasi.value.cooked {
-                        output.push_str(cooked.as_str());
+                        output.push_str(
+                            &cooked
+                                .chars()
+                                .map(|c| c.to_char().unwrap_or('\u{FFFD}'))
+                                .collect::<String>(),
+                        );
                     }
                     if let Some(expression) = literal.expressions.get(index) {
                         let span = expression.span();
@@ -1203,13 +1212,7 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                         ObjectPropertyKind::ObjectProperty(property) => {
-                            if property.kind != oxc_ast::ast::PropertyKind::Init {
-                                return Err(RuntimeError::unsupported(
-                                    "ObjectExpression",
-                                    property.span,
-                                ));
-                            }
-                            let key = if property.computed {
+                            let key = if property.key.is_expression() {
                                 let key =
                                     self.eval_expression(property_key_expression(&property.key)?)?;
                                 to_property_key(&key, property.key.span())?
@@ -1224,6 +1227,29 @@ impl<'a> Interpreter<'a> {
                             }
                             let value = self.eval_expression(&property.value)?;
                             values.insert(key, value);
+                        }
+                        ObjectPropertyKind::MethodProperty(method) => {
+                            if method.kind != oxc_ast::ast::ObjectMethodKind::Method {
+                                return Err(RuntimeError::unsupported(
+                                    "ObjectExpression",
+                                    method.span,
+                                ));
+                            }
+                            let key = if method.key.is_expression() {
+                                let key =
+                                    self.eval_expression(property_key_expression(&method.key)?)?;
+                                to_property_key(&key, method.key.span())?
+                            } else {
+                                static_property_key(&method.key)?
+                            };
+                            if is_blocked_member(&key) {
+                                return Err(RuntimeError::type_error(
+                                    format!("Property '{key}' is not available in CodeMode."),
+                                    method.key.span(),
+                                ));
+                            }
+                            let id = self.create_function(&method.value)?;
+                            values.insert(key, Value::Function(id));
                         }
                     }
                 }
@@ -5592,7 +5618,7 @@ impl<'a> Interpreter<'a> {
                 };
                 let mut consumed = Vec::new();
                 for property in &object.properties {
-                    let key = if property.computed {
+                    let key = if property.key.is_expression() {
                         let key = self.eval_expression(property_key_expression(&property.key)?)?;
                         to_property_key(&key, property.key.span())?
                     } else {
@@ -5640,7 +5666,7 @@ impl<'a> Interpreter<'a> {
                     }
                 };
                 for (index, element) in array.elements.iter().enumerate() {
-                    if let Some(element) = element {
+                    if let Some(element) = element.as_binding_pattern() {
                         let value = source
                             .borrow()
                             .get(index)
@@ -8495,8 +8521,18 @@ fn property_key_expression<'a, 'b>(
 fn static_property_key(key: &PropertyKey<'_>) -> Result<String, RuntimeError> {
     match key {
         PropertyKey::StaticIdentifier(identifier) => Ok(identifier.name.as_str().to_owned()),
+        PropertyKey::StaticStringLiteral(literal) => Ok(literal
+            .value
+            .chars()
+            .map(|c| c.to_char().unwrap_or('\u{FFFD}'))
+            .collect()),
+        PropertyKey::StaticNumericLiteral(literal) => Ok(format_number(literal.value)),
         _ => match key.as_expression() {
-            Some(Expression::StringLiteral(literal)) => Ok(literal.value.as_str().to_owned()),
+            Some(Expression::StringLiteral(literal)) => Ok(literal
+                .value
+                .chars()
+                .map(|c| c.to_char().unwrap_or('\u{FFFD}'))
+                .collect()),
             Some(Expression::NumericLiteral(literal)) => Ok(format_number(literal.value)),
             _ => Err(RuntimeError::unsupported("PropertyKey", key.span())),
         },
@@ -9707,7 +9743,11 @@ fn collect_binding_names<'a>(pattern: &'a BindingPattern<'a>, out: &mut Vec<&'a 
             }
         }
         BindingPattern::ArrayPattern(array) => {
-            for element in array.elements.iter().flatten() {
+            for element in array
+                .elements
+                .iter()
+                .filter_map(|element| element.as_binding_pattern())
+            {
                 collect_binding_names(element, out);
             }
             if let Some(rest) = &array.rest {

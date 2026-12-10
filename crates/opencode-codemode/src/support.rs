@@ -361,14 +361,20 @@ impl Inspector {
                 for property in &object.properties {
                     match property {
                         ObjectPropertyKind::ObjectProperty(property) => {
-                            if property.kind != oxc_ast::ast::PropertyKind::Init {
-                                self.unsupported("ObjectExpression", property.span);
-                                continue;
-                            }
-                            if property.computed {
+                            if property.key.is_expression() {
                                 self.property_key(&property.key);
                             }
                             self.expression(&property.value);
+                        }
+                        ObjectPropertyKind::MethodProperty(method) => {
+                            if method.kind != oxc_ast::ast::ObjectMethodKind::Method {
+                                self.unsupported("ObjectExpression", method.span);
+                                continue;
+                            }
+                            if method.key.is_expression() {
+                                self.property_key(&method.key);
+                            }
+                            self.function(&method.value);
                         }
                         ObjectPropertyKind::SpreadProperty(spread) => {
                             self.expression(&spread.argument);
@@ -481,7 +487,7 @@ impl Inspector {
             BindingPattern::BindingIdentifier(_) => {}
             BindingPattern::ObjectPattern(object) => {
                 for property in &object.properties {
-                    if property.computed {
+                    if property.key.is_expression() {
                         self.property_key(&property.key);
                     }
                     self.pattern(&property.value);
@@ -491,7 +497,11 @@ impl Inspector {
                 }
             }
             BindingPattern::ArrayPattern(array) => {
-                for element in array.elements.iter().flatten() {
+                for element in array
+                    .elements
+                    .iter()
+                    .filter_map(|element| element.as_binding_pattern())
+                {
                     self.pattern(element);
                 }
                 if let Some(rest) = &array.rest {

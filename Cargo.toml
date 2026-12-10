@@ -37,19 +37,19 @@ for_kv_map = "allow"
 version = "0.1.0"
 edition = "2021"
 # MSRV: 依存セットが 2025 年世代で高い要求値を持つ。
-# oxc_parser 0.154 = 1.97 / sqlx 0.9 = 1.94 / tree-sitter 0.27 = 1.90 /
+# oxc_parser 0.162 = 1.98 / sqlx 0.9 = 1.94 / tree-sitter 0.27 = 1.90 /
 # edition 2024 依存 (rand 0.10 / toml 1.2 / notify 8.2 等) = 1.85。
-# 現行ツールチェーンは 1.100.0 で検証済み、宣言値は 1.97 とする。
-rust-version = "1.97"
+# 現行ツールチェーンは 1.100.0 で検証済み、宣言値は 1.98 とする。
+rust-version = "1.98"
 authors = ["OpenCode Team"]
 license = "MIT"
 
 [workspace.dependencies]
-oxc_allocator = "=0.154.0"
-oxc_ast = "=0.154.0"
-oxc_parser = "=0.154.0"
-oxc_span = "=0.154.0"
-oxc_syntax = "=0.154.0"
+oxc_allocator = "=0.162.0"
+oxc_ast = "=0.162.0"
+oxc_parser = "=0.162.0"
+oxc_span = "=0.162.0"
+oxc_syntax = "=0.162.0"
 indexmap = "2"
 tokio = { version = "1", features = [
     "fs",
@@ -83,7 +83,7 @@ notify = "8"
 walkdir = "2"
 nucleo-matcher = "=0.3.1"
 syntect = { version = "=5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
-similar = "=2.7.0"
+similar = "=3.2.1"
 dirs = "7"
 async-trait = "0.1"
 futures = "0.3"
