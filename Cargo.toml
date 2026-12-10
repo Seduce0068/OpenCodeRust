@@ -45,11 +45,11 @@ authors = ["OpenCode Team"]
 license = "MIT"
 
 [workspace.dependencies]
-oxc_allocator = "=0.162.0"
-oxc_ast = "=0.162.0"
-oxc_parser = "=0.162.0"
-oxc_span = "=0.162.0"
-oxc_syntax = "=0.162.0"
+oxc_allocator = "0.162"
+oxc_ast = "0.162"
+oxc_parser = "0.162"
+oxc_span = "0.162"
+oxc_syntax = "0.162"
 indexmap = "2"
 tokio = { version = "1", features = [
     "fs",
@@ -81,9 +81,9 @@ hex = "0.4"
 clap = { version = "4", features = ["derive"] }
 notify = "8"
 walkdir = "2"
-nucleo-matcher = "=0.3.1"
-syntect = { version = "=5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
-similar = "=3.2.1"
+nucleo-matcher = "0.3"
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
+similar = "3.2"
 dirs = "7"
 async-trait = "0.1"
 futures = "0.3"
