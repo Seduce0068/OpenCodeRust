@@ -7227,6 +7227,9 @@ fn map_worktree_error(err: WorktreeError) -> ApiError {
         },
         WorktreeError::NotFound(_) => ApiError::NotFound("worktree not found".to_string()),
         WorktreeError::IoError(_) => ApiError::InternalError("io error".to_string()),
+        // 検証失敗は入力値を一切含めない固定文言で返す（パス・ブランチ名の漏洩防止）。
+        WorktreeError::InvalidPath => ApiError::BadRequest("invalid worktree path".to_string()),
+        WorktreeError::InvalidBranch => ApiError::BadRequest("invalid branch name".to_string()),
     }
 }
 
@@ -12191,6 +12194,16 @@ mod worktree_error_mapping_tests {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
             ),
+            (
+                WorktreeError::InvalidPath,
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+            ),
+            (
+                WorktreeError::InvalidBranch,
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+            ),
         ];
 
         for (err, expected_status, expected_type) in cases {
@@ -12209,6 +12222,28 @@ mod worktree_error_mapping_tests {
             let value: serde_json::Value =
                 serde_json::from_str(&body).expect("body should be JSON");
             assert_eq!(value["error"]["type"], expected_type);
+        }
+    }
+
+    /// 検証失敗レスポンスが入力値を含まない固定文言であることを検証する。
+    #[tokio::test]
+    async fn worktree_validation_errors_use_fixed_messages() {
+        let cases = [
+            (WorktreeError::InvalidPath, "invalid worktree path"),
+            (WorktreeError::InvalidBranch, "invalid branch name"),
+        ];
+
+        for (err, expected_message) in cases {
+            let response = map_worktree_error(err).into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body should be readable");
+            let value: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("body should be JSON");
+            assert_eq!(value["error"]["type"], "bad_request");
+            assert_eq!(value["error"]["message"], expected_message);
         }
     }
 }

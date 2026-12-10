@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,13 @@ pub enum WorktreeError {
     NotFound(String),
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
+    /// 入力パスが許可ルート外、またはオプション注入の恐れがある場合。
+    /// 値は保持せず固定文言のみを返す（情報漏洩防止）。
+    #[error("invalid worktree path")]
+    InvalidPath,
+    /// ブランチ名が git の ref 形式として不正な場合。値は保持しない。
+    #[error("invalid branch name")]
+    InvalidBranch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +46,106 @@ fn run_git(args: &[&str], cwd: &Path) -> Result<String, WorktreeError> {
 
 fn is_git_repo(path: &Path) -> bool {
     path.join(".git").exists() || run_git(&["rev-parse", "--git-dir"], path).is_ok()
+}
+
+/// ブランチ名が git の ref 名として安全かを検査する。
+///
+/// `git check-ref-format --branch` と同等の拒否条件を、サブプロセスを起動せずに
+/// 実現する。先頭 `-`（オプション注入）、空白・制御文字、`..`、`@{`、連続スラッシュ、
+/// 先頭/末尾スラッシュ、ドットで始まる構成要素、`.lock` で終わる構成要素、
+/// 末尾ドット、予約名 `@`、および glob 等特殊文字を却下する。
+/// 日本語などの非 ASCII 文字は git が許容するためそのまま通す。
+fn is_valid_branch_name(branch: &str) -> bool {
+    if branch.is_empty() || branch == "@" {
+        return false;
+    }
+    if branch.starts_with('-') || branch.ends_with('.') {
+        return false;
+    }
+    if branch.contains("..") || branch.contains("@{") || branch.contains("//") {
+        return false;
+    }
+    if branch.starts_with('/') || branch.ends_with('/') {
+        return false;
+    }
+    let has_forbidden_char = branch.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    });
+    if has_forbidden_char {
+        return false;
+    }
+    branch.split('/').all(|component| {
+        !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock")
+    })
+}
+
+/// worktree の配置を許可ルート（リポジトリの親ディレクトリ）配下へ閉じ込める。
+///
+/// 返すのは git へ渡すための絶対パス（相対入力は許可ルートと結合したもの）。
+/// 存在しないパスは作成前に検証するため、最も近い存在する祖先を canonicalize し、
+/// シンボリックリンクを辿った実体基準で containment を判定する。
+fn validate_confined_path(repo_path: &Path, candidate: &str) -> Result<PathBuf, WorktreeError> {
+    if candidate.is_empty() || candidate.starts_with('-') {
+        return Err(WorktreeError::InvalidPath);
+    }
+
+    let candidate_path = Path::new(candidate);
+    if candidate_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(WorktreeError::InvalidPath);
+    }
+
+    let allowed_root = std::fs::canonicalize(repo_path)
+        .map_err(|_| WorktreeError::InvalidPath)?
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or(WorktreeError::InvalidPath)?;
+
+    let joined = if candidate_path.is_absolute() {
+        candidate_path.to_path_buf()
+    } else {
+        allowed_root.join(candidate_path)
+    };
+
+    // `.` を除去して絶対パスへ正規化する（git へ渡す値も同じものを使う）。
+    let mut lexical = PathBuf::new();
+    for component in joined.components() {
+        if matches!(component, Component::CurDir) {
+            continue;
+        }
+        lexical.push(component.as_os_str());
+    }
+
+    // 存在しないパスは作成前に検証するため、最も近い存在する祖先を canonicalize
+    // してから残りの構成要素を連結し、シンボリックリンク経由の脱出も検出する。
+    let mut ancestors = lexical.ancestors();
+    let first = ancestors.next().ok_or(WorktreeError::InvalidPath)?;
+    let mut existing = None;
+    let mut tail = Vec::new();
+    for ancestor in std::iter::once(first).chain(ancestors) {
+        match std::fs::canonicalize(ancestor) {
+            Ok(canonical) => {
+                existing = Some(canonical);
+                break;
+            }
+            Err(_) => {
+                if let Some(name) = ancestor.file_name() {
+                    tail.push(name.to_os_string());
+                }
+            }
+        }
+    }
+    let mut resolved = existing.ok_or(WorktreeError::InvalidPath)?;
+    for name in tail.into_iter().rev() {
+        resolved.push(name);
+    }
+
+    if !resolved.starts_with(&allowed_root) {
+        return Err(WorktreeError::InvalidPath);
+    }
+    Ok(lexical)
 }
 
 /// 現在の worktree レコードを結果へ push する共通処理。
@@ -146,6 +253,10 @@ fn create_worktree(
 
     let default_branch_name = format!("worktree-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
     let branch_name = branch.unwrap_or(&default_branch_name);
+    if !is_valid_branch_name(branch_name) {
+        // 先頭 `-` のオプション注入や ref 不正を git へ渡さない。
+        return Err(WorktreeError::InvalidBranch);
+    }
 
     let repo_name = repo_path
         .file_name()
@@ -153,20 +264,10 @@ fn create_worktree(
         .unwrap_or_else(|| "repo".to_string());
     let default_worktree_path = format!("{}-{}", repo_name, branch_name);
 
-    let worktree_path = target_path
-        .map(|s| s.to_string())
-        .unwrap_or(default_worktree_path);
-
-    let full_path = if Path::new(&worktree_path).is_absolute() {
-        worktree_path.clone()
-    } else {
-        repo_path
-            .parent()
-            .map(|p| p.join(&worktree_path))
-            .unwrap_or_else(|| repo_path.join(&worktree_path))
-            .to_string_lossy()
-            .to_string()
-    };
+    let worktree_path = target_path.unwrap_or(&default_worktree_path);
+    // 絶対パス脱出と `../` をここで遮断し、許可ルート配下の絶対パスだけを git へ渡す。
+    let full_path = validate_confined_path(repo_path, worktree_path)?;
+    let full_path = full_path.to_string_lossy().to_string();
 
     if branch_exists(repo_path, branch_name) {
         // 既存ブランチに -b を付けると同名ブランチの新規作成になり失敗するため、
@@ -209,7 +310,12 @@ fn remove_worktree(
         return Err(WorktreeError::NotGitRepo);
     }
 
-    let mut args = vec!["worktree", "remove", worktree_path];
+    // HTTP 本文の path をそのまま位置引数へ渡すと、先頭 `-` のオプション注入や
+    // `../` / 絶対パス脱出が可能になるため、許可ルート配下へ閉じ込める。
+    let full_path = validate_confined_path(repo_path, worktree_path)?;
+    let full_path = full_path.to_string_lossy().to_string();
+
+    let mut args = vec!["worktree", "remove", full_path.as_str()];
     if force {
         args.push("--force");
     }
@@ -580,6 +686,115 @@ detached
             .await
             .unwrap();
         // git が worktree ディレクトリを削除するため、リポジトリのみ片付ける。
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    /// 回帰テスト: 許可ルート外の絶対パスを worktree 先に指定すると、
+    /// git を起動する前に拒否され、脱出先へディレクトリが作られないこと。
+    #[test]
+    fn create_worktree_rejects_absolute_path_outside_allowed_root() {
+        let repo = init_git_repo();
+        let grandparent = repo
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("/"));
+        let outside = grandparent
+            .join(format!("outside-root-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string();
+
+        let result = create_worktree(&repo, Some("feature-escape"), Some(outside.as_str()));
+
+        assert!(matches!(result, Err(WorktreeError::InvalidPath)));
+        assert!(!Path::new(&outside).exists());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    /// 回帰テスト: 相対・絶対のいずれでも `..` による脱出を拒否すること。
+    #[test]
+    fn create_worktree_rejects_parent_dir_traversal() {
+        let repo = init_git_repo();
+        let relative = format!("../escape-{}", uuid::Uuid::new_v4());
+        assert!(matches!(
+            create_worktree(&repo, Some("feature-traversal"), Some(relative.as_str())),
+            Err(WorktreeError::InvalidPath)
+        ));
+
+        let absolute = format!(
+            "{}/../escape-{}",
+            repo.parent().unwrap().display(),
+            uuid::Uuid::new_v4()
+        );
+        assert!(matches!(
+            create_worktree(&repo, Some("feature-traversal"), Some(absolute.as_str())),
+            Err(WorktreeError::InvalidPath)
+        ));
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    /// 回帰テスト: 先頭 `-` のオプション注入を含む不正ブランチ名を拒否し、
+    /// 対象ディレクトリが一切作られないこと。
+    #[test]
+    fn create_worktree_rejects_invalid_branch_names() {
+        let repo = init_git_repo();
+        let target = worktree_target(&repo);
+
+        for bad in [
+            "--force",
+            "-x",
+            "bad branch",
+            "bad..branch",
+            "bad~branch",
+            "bad@{1}",
+            "feature//x",
+            "x.lock",
+        ] {
+            let result = create_worktree(&repo, Some(bad), Some(target.as_str()));
+            assert!(
+                matches!(result, Err(WorktreeError::InvalidBranch)),
+                "branch `{bad}` should be rejected"
+            );
+        }
+        assert!(!Path::new(&target).exists());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    /// 回帰テスト: 削除時に HTTP 本文由来の脱出パス・オプション様文字列を拒否すること。
+    #[test]
+    fn remove_worktree_rejects_escaping_and_option_like_paths() {
+        let repo = init_git_repo();
+        let outside = repo
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("/"))
+            .join(format!("outside-root-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string();
+
+        for bad in ["--force", "-x", "../escape", outside.as_str()] {
+            assert!(
+                matches!(
+                    remove_worktree(&repo, bad, false),
+                    Err(WorktreeError::InvalidPath)
+                ),
+                "path `{bad}` should be rejected"
+            );
+        }
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    /// 回帰テスト: 許可ルート配下の正当なパスは作成・削除ともに従来どおり成功すること。
+    #[test]
+    fn remove_worktree_accepts_confined_path() {
+        let repo = init_git_repo();
+        let target = worktree_target(&repo);
+
+        let info = create_worktree(&repo, Some("feature-remove"), Some(target.as_str())).unwrap();
+        assert_eq!(info.path, target);
+        assert!(Path::new(&target).exists());
+
+        remove_worktree(&repo, target.as_str(), true).unwrap();
+        assert!(!Path::new(&target).exists());
         std::fs::remove_dir_all(&repo).unwrap();
     }
 }
