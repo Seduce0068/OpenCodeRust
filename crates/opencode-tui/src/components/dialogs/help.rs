@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -13,6 +15,10 @@ use super::DialogClickMap;
 pub struct HelpDialog {
     open: bool,
     click_map: DialogClickMap,
+    /// Paragraph の先頭行からのオフセット。
+    scroll_offset: u16,
+    /// 直近の render で算出したスクロール上限（全行数 - 表示行数）。
+    max_scroll: Cell<u16>,
 }
 
 impl HelpDialog {
@@ -20,11 +26,14 @@ impl HelpDialog {
         Self {
             open: false,
             click_map: DialogClickMap::default(),
+            scroll_offset: 0,
+            max_scroll: Cell::new(0),
         }
     }
 
     pub fn open(&mut self) {
         self.open = true;
+        self.scroll_offset = 0;
     }
 
     pub fn close(&mut self) {
@@ -33,6 +42,32 @@ impl HelpDialog {
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// スクロール位置を先頭に戻す（`open()` でも呼ばれる）。
+    pub fn reset_scroll(&mut self) {
+        self.scroll_offset = 0;
+    }
+
+    /// 現在のスクロール位置（行オフセット）。
+    pub fn scroll_offset(&self) -> u16 {
+        self.scroll_offset
+    }
+
+    /// 表示範囲を 1 行上へ移動する。
+    pub fn scroll_up(&mut self) {
+        self.scroll_offset = self.scroll_offset.saturating_sub(1);
+    }
+
+    /// 表示範囲を 1 行下へ移動する。
+    ///
+    /// `max` は呼び出し側が渡す上限だが、実際に描画できる範囲は `render` が
+    /// 行数と表示領域から算出するため、その上限を超えないよう更に丸める。
+    pub fn scroll_down(&mut self, max: u16) {
+        let limit = max.min(self.max_scroll.get());
+        if self.scroll_offset < limit {
+            self.scroll_offset += 1;
+        }
     }
 
     /// Return `true` when the click landed on the dialog frame, so the app
@@ -46,8 +81,9 @@ impl HelpDialog {
             return;
         }
 
-        // 80x24 の viewport に収まる高さ 22（内側 20 行）を維持し、
-        // キー割当と IME 注記が末尾まで見えるよう表示行を整理している。
+        // 80x24 では従来どおり高さ 22（内側 20 行）に収まる。小さい端末では
+        // centered_rect がビューポートへクランプするため、ここでは表示行数と
+        // コンテンツ行数からスクロール範囲を算出して末尾のセクションへ到達できるようにする。
         let dialog_area = centered_rect(74, 22, area);
         self.click_map.set_area(dialog_area);
         frame.render_widget(Clear, dialog_area);
@@ -106,8 +142,15 @@ impl HelpDialog {
             Line::from("  Command palette -> Toggle appearance: dark / light"),
         ];
 
+        let line_count = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        let max_scroll = line_count.saturating_sub(layout[0].height);
+        self.max_scroll.set(max_scroll);
+        let scroll_offset = self.scroll_offset.min(max_scroll);
+
         frame.render_widget(
-            Paragraph::new(lines).style(Style::default().fg(theme.text)),
+            Paragraph::new(lines)
+                .style(Style::default().fg(theme.text))
+                .scroll((scroll_offset, 0)),
             layout[0],
         );
         frame.render_widget(
@@ -298,5 +341,141 @@ mod tests {
             text.contains("IME is not supported") && text.contains("Japanese with Ctrl+V"),
             "IME limitation and paste guidance must be visible"
         );
+    }
+
+    // --- 小端末対応（スクロール） ---
+
+    #[test]
+    fn render_at_80x24_keeps_original_layout() {
+        let mut dialog = HelpDialog::new();
+        dialog.open();
+        let theme = Theme::default();
+
+        let text = render_to_string(80, 24, |frame| {
+            dialog.render(frame, Rect::new(0, 0, 80, 24), &theme);
+        });
+        let rows: Vec<&str> = text.lines().collect();
+
+        assert_eq!(rows.len(), 24, "full viewport is rendered");
+        assert!(
+            rows[2].contains("General"),
+            "content still starts on the first inner row at 80x24"
+        );
+        assert!(
+            rows[21].contains("Esc") && rows[21].contains("close"),
+            "close hint stays pinned on the last inner row at 80x24"
+        );
+        assert!(
+            text.contains("Command palette -> Toggle appearance: dark / light"),
+            "every original line is still drawn at 80x24"
+        );
+        assert_eq!(dialog.scroll_offset(), 0, "80x24 never scrolls by default");
+    }
+
+    #[test]
+    fn small_terminal_can_scroll_to_tail_sections() {
+        let mut dialog = HelpDialog::new();
+        dialog.open();
+        let theme = Theme::default();
+
+        let before = render_to_string(80, 20, |frame| {
+            dialog.render(frame, Rect::new(0, 0, 80, 20), &theme);
+        });
+        assert!(
+            before.contains("Esc") && before.contains("close"),
+            "close hint must be readable even before scrolling on a 20-row terminal"
+        );
+        assert!(
+            !before.contains("Command palette -> Toggle appearance"),
+            "tail line must be clipped before scrolling on a 20-row terminal"
+        );
+
+        for _ in 0..10 {
+            dialog.scroll_down(50);
+        }
+        assert!(
+            dialog.scroll_offset() > 0,
+            "scroll must move on a short terminal"
+        );
+
+        let after = render_to_string(80, 20, |frame| {
+            dialog.render(frame, Rect::new(0, 0, 80, 20), &theme);
+        });
+        assert!(
+            after.contains("Dialogs"),
+            "Dialogs section must remain reachable after scrolling"
+        );
+        assert!(
+            after.contains("Command palette -> Toggle appearance: dark / light"),
+            "last help line must be readable after scrolling"
+        );
+        assert!(
+            after.contains("Esc") && after.contains("close"),
+            "close hint must stay readable on a short terminal"
+        );
+    }
+
+    #[test]
+    fn scroll_is_clamped_to_visible_range_and_reversible() {
+        let mut dialog = HelpDialog::new();
+        dialog.open();
+        let theme = Theme::default();
+
+        let _ = render_to_string(80, 20, |frame| {
+            dialog.render(frame, Rect::new(0, 0, 80, 20), &theme);
+        });
+        for _ in 0..50 {
+            dialog.scroll_down(50);
+        }
+        // 18 行のコンテンツに対し表示領域は 15 行なので上限は 3。
+        assert_eq!(
+            dialog.scroll_offset(),
+            3,
+            "scroll must stop at the last line"
+        );
+
+        dialog.scroll_up();
+        assert_eq!(dialog.scroll_offset(), 2, "scroll_up moves back one line");
+
+        dialog.reset_scroll();
+        assert_eq!(dialog.scroll_offset(), 0, "reset_scroll returns to the top");
+    }
+
+    #[test]
+    fn scroll_down_is_noop_when_all_lines_fit() {
+        let mut dialog = HelpDialog::new();
+        dialog.open();
+        let theme = Theme::default();
+
+        let _ = render_to_string(80, 24, |frame| {
+            dialog.render(frame, Rect::new(0, 0, 80, 24), &theme);
+        });
+        for _ in 0..10 {
+            dialog.scroll_down(50);
+        }
+
+        assert_eq!(
+            dialog.scroll_offset(),
+            0,
+            "no scroll range when everything fits"
+        );
+    }
+
+    #[test]
+    fn open_resets_scroll_position() {
+        let mut dialog = HelpDialog::new();
+        dialog.open();
+        let theme = Theme::default();
+
+        let _ = render_to_string(80, 20, |frame| {
+            dialog.render(frame, Rect::new(0, 0, 80, 20), &theme);
+        });
+        dialog.scroll_down(50);
+        assert!(dialog.scroll_offset() > 0);
+
+        dialog.close();
+        dialog.open();
+
+        assert_eq!(dialog.scroll_offset(), 0, "reopening starts at the top");
     }
 }

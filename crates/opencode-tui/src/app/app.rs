@@ -1397,8 +1397,13 @@ impl App {
             return Ok(true);
         }
         if self.help_dialog.is_open() {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                self.help_dialog.close();
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.help_dialog.close(),
+                // 小さい端末でも末尾のセクションへ到達できるようにする。
+                // 上限は render 側の実レンジでクランプされる。
+                KeyCode::PageUp => self.help_dialog.scroll_up(),
+                KeyCode::PageDown => self.help_dialog.scroll_down(50),
+                _ => {}
             }
             return Ok(true);
         }
