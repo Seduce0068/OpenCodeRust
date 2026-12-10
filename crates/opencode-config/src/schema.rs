@@ -1731,11 +1731,49 @@ fn oauth_config_from_value(value: serde_json::Value) -> Option<McpOAuthConfig> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `formatter` 設定セクション。
+///
+/// 採用方針: 入力ワイヤーは従来どおり `boolean | object` を受け付ける。
+/// ただし旧来の untagged enum では `true` が `Disabled(true)` に落ち、
+/// 「有効化」のつもりが「無効化」として読まれて意味が反転していた。
+/// そこで `Deserialize` を自前実装し、`true` のみを `Enabled(空 map)`
+/// （デフォルト設定での有効化）へ正規化する。
+///
+/// 後方互換: `false` は従来どおり `Disabled(false)`（無効）、object は
+/// 従来どおり `Enabled(map)`（有効・エントリ付き）を維持する。キー名・型は
+/// 不変なので、設定マージ (`DeepMerge`) / `known_config_keys` /
+/// `config --check` の既存経路もそのまま動作する。
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum FormatterConfig {
+    /// `false` はフォーマッタ無効。カスタム `Deserialize` は `true` を
+    /// ここへ入れない（後方互換のため `bool` 型自体は維持する）。
     Disabled(bool),
+    /// object による有効化。`true` は空 map としてここへ正規化される。
     Enabled(HashMap<String, FormatterEntry>),
+}
+
+/// `formatter` の入力ワイヤー表現。カスタム `Deserialize` 実装内だけで使う
+/// 内部型で、公開 API（`FormatterConfig`）の形は変更しない。
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FormatterConfigRepr {
+    Boolean(bool),
+    Entries(HashMap<String, FormatterEntry>),
+}
+
+impl<'de> Deserialize<'de> for FormatterConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match FormatterConfigRepr::deserialize(deserializer)? {
+            // `true` は「有効化」。旧来の `Disabled(true)` による意味反転を
+            // ここで吸収し、空 map（デフォルト設定）として有効化へ変換する。
+            FormatterConfigRepr::Boolean(true) => Ok(Self::Enabled(HashMap::new())),
+            // `false` は従来どおり無効。
+            FormatterConfigRepr::Boolean(false) => Ok(Self::Disabled(false)),
+            // object は従来どおりエントリ付きの有効化。
+            FormatterConfigRepr::Entries(entries) => Ok(Self::Enabled(entries)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -4390,5 +4428,82 @@ mod tests {
         let current = base.providers.as_ref().expect("providers map");
         assert!(!current.contains_key("conflict-id"));
         assert!(current.contains_key("other-id"));
+    }
+
+    /// Regression: `formatter: true` used to land in `Disabled(true)` and thus
+    /// turn formatting off, inverting the user's intent. It must now enable
+    /// formatting with an empty (default) entry map, both directly and through
+    /// the `Config` field.
+    #[test]
+    fn formatter_true_enables_with_empty_map() {
+        let direct: FormatterConfig = serde_json::from_str("true").unwrap();
+        assert!(
+            matches!(&direct, FormatterConfig::Enabled(entries) if entries.is_empty()),
+            "true must enable with an empty entry map"
+        );
+
+        let config: Config = serde_json::from_str(r#"{"formatter":true}"#).unwrap();
+        match config.formatter {
+            Some(FormatterConfig::Enabled(entries)) => assert!(entries.is_empty()),
+            Some(FormatterConfig::Disabled(_)) => panic!("true must not disable the formatter"),
+            None => panic!("formatter key must be present"),
+        }
+    }
+
+    /// `false` must keep its original meaning: formatting disabled.
+    #[test]
+    fn formatter_false_still_disables() {
+        let config: Config = serde_json::from_str(r#"{"formatter":false}"#).unwrap();
+        match config.formatter {
+            Some(FormatterConfig::Disabled(value)) => {
+                assert!(!value, "false must stay the disabled value")
+            }
+            Some(FormatterConfig::Enabled(_)) => panic!("false must not enable the formatter"),
+            None => panic!("formatter key must be present"),
+        }
+    }
+
+    /// The object form must keep its original behavior: enabled with the
+    /// supplied per-formatter entries untouched.
+    #[test]
+    fn formatter_object_keeps_existing_entries() {
+        let config: Config = serde_json::from_str(
+            r#"{"formatter":{"prettier":{"command":["prettier"],"extensions":["ts"]}}}"#,
+        )
+        .unwrap();
+        match config.formatter {
+            Some(FormatterConfig::Enabled(entries)) => {
+                let entry = entries.get("prettier").expect("entry preserved");
+                assert_eq!(entry.command.len(), 1);
+                assert_eq!(entry.command.first().map(String::as_str), Some("prettier"));
+                assert_eq!(entry.extensions.len(), 1);
+                assert_eq!(entry.extensions.first().map(String::as_str), Some("ts"));
+            }
+            _ => panic!("object form must enable with entries"),
+        }
+    }
+
+    /// Existing merge / serialization paths stay intact: an overlay object
+    /// deep-merges into a `true`-enabled base, and writing back / reloading
+    /// keeps `formatter` enabled under the same key and object wire shape.
+    #[test]
+    fn formatter_merge_and_roundtrip_keep_enabled_state() {
+        let mut base: Config = serde_json::from_str(r#"{"formatter":true}"#).unwrap();
+        let overlay: Config =
+            serde_json::from_str(r#"{"formatter":{"rustfmt":{"command":["rustfmt"]}}}"#).unwrap();
+        base.merge(overlay);
+
+        match &base.formatter {
+            Some(FormatterConfig::Enabled(entries)) => assert!(entries.contains_key("rustfmt")),
+            _ => panic!("merged formatter must stay enabled"),
+        }
+
+        let serialized = serde_json::to_value(&base).unwrap();
+        assert!(serialized.get("formatter").is_some());
+        let reloaded: Config = serde_json::from_value(serialized).unwrap();
+        assert!(matches!(
+            reloaded.formatter,
+            Some(FormatterConfig::Enabled(_))
+        ));
     }
 }
