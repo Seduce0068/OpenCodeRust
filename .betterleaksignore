@@ -1,3 +1,4 @@
-274525cf18bda53105833d7ea791414de00638c7:crates/opencode-tui/src/api.rs:jwt:1260
-573b85c09c439183f7c14d5e685a820eda5ea234:crates/opencode-mcp/src/discovery.rs:generic-credential-uri:89
-ec108e5dd9a6dc2d1d45bf6d6ed8b9e3658e60d9:todo.md:generic-credential-uri:835
+# Dummy JWT / documentation examples confirmed during review (2026-12-16).
+bc186e39ba6085e6b245a6c63da0e2b3e3c588b9:crates/opencode-mcp/src/discovery.rs:generic-credential-uri:89
+bc186e39ba6085e6b245a6c63da0e2b3e3c588b9:crates/opencode-tui/src/api.rs:jwt:1463
+bc186e39ba6085e6b245a6c63da0e2b3e3c588b9:todo.md:generic-credential-uri:1109
