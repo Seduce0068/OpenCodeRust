@@ -492,7 +492,7 @@ markdownlint docs/opencode-codemode.md
 
 ## References
 
-- ローカル参照checkout: `/data/data/com.termux/files/home/projects/opencode-official`
+- ローカル参照checkout: `/data/data/com.termux/files/home/user/opencode-official`
   (`anomalyco/opencode`、`dev` @ `5be4b1642bf8d84f69b3c53e24147b85637bba1c`、
   2026-10-25、`packages/codemode` v2.1.4)。今後の調査はこの作業ツリーを使う。
 - 現在のRust実装が監査したbaseline: `941e71dbbb94ea5b32226c2845585992dadb361f`
