@@ -97,7 +97,7 @@ impl PtySessionInner {
 /// callers. `PtySession.status` stays a plain serde value field, while the
 /// live value is shared with the blocking reader via `Arc<Mutex<..>>` (M-43).
 fn apply_live_status(session: &mut PtySession, status: &Arc<Mutex<PtyStatus>>) {
-    session.status = *status.lock().unwrap();
+    session.status = *status.lock().unwrap_or_else(|p| p.into_inner());
 }
 
 pub struct PtyManager {
@@ -229,8 +229,8 @@ impl PtyManager {
                     Ok(n) => {
                         let chunk = buf[..n].to_vec();
                         {
-                            let mut b = buffer_clone.lock().unwrap();
-                            let mut c = cursor_clone.lock().unwrap();
+                            let mut b = buffer_clone.lock().unwrap_or_else(|p| p.into_inner());
+                            let mut c = cursor_clone.lock().unwrap_or_else(|p| p.into_inner());
                             b.extend_from_slice(&chunk);
                             *c += n;
                             // Trim buffer if it exceeds the limit, matching TS behaviour.
@@ -248,7 +248,7 @@ impl PtyManager {
             // Publish the terminal status through the shared handle before
             // reaping: `wait()` below may block, and the end status must
             // already be visible to `PtyInfo` read paths when that happens.
-            *status_clone.lock().unwrap() = final_status;
+            *status_clone.lock().unwrap_or_else(|p| p.into_inner()) = final_status;
             // Reap the child so it does not linger as a zombie. A poisoned
             // mutex must not skip wait(): that would mark the entry reaped
             // while leaving an unreaped child (R4). Recover the inner guard.
@@ -362,7 +362,11 @@ impl PtyManager {
                 resources.reader_handle.abort();
                 // Signal via the independent killer: this works even while the
                 // reader is blocked in `wait()` holding the `child` lock (M-43).
-                let _ = resources.killer.lock().unwrap().kill();
+                let _ = resources
+                    .killer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .kill();
                 // Reap on a blocking thread so the killed child is not left as a
                 // zombie (this covers the forced-kill path above).
                 let child = resources.child.clone();
@@ -388,7 +392,7 @@ impl PtyManager {
             resources
                 .master
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|p| p.into_inner())
                 .resize(PtySize {
                     rows,
                     cols,
@@ -417,7 +421,7 @@ impl PtyManager {
         };
 
         tokio::task::spawn_blocking(move || {
-            let mut w = writer.lock().unwrap();
+            let mut w = writer.lock().unwrap_or_else(|p| p.into_inner());
             w.write_all(&data)
                 .map_err(|e| PtyError::IoError(e.to_string()))?;
             w.flush().map_err(|e| PtyError::IoError(e.to_string()))?;
@@ -436,7 +440,10 @@ impl PtyManager {
             .ok_or_else(|| PtyError::SessionNotFound(id.to_string()))?;
 
         let data = {
-            let mut buf = inner.output_buffer.lock().unwrap();
+            let mut buf = inner
+                .output_buffer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let bytes: Vec<u8> = buf.drain(..).collect();
             String::from_utf8_lossy(&bytes).into_owned()
         };
@@ -464,9 +471,12 @@ impl PtyManager {
             .ok_or_else(|| PtyError::SessionNotFound(id.to_string()))?;
 
         let (buffer_snapshot, buffer_start, cursor) = {
-            let buf = inner.output_buffer.lock().unwrap();
-            let cursor = *inner.cursor.lock().unwrap();
-            let buffer_start = cursor - buf.len();
+            let buf = inner
+                .output_buffer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let cursor = *inner.cursor.lock().unwrap_or_else(|p| p.into_inner());
+            let buffer_start = cursor.saturating_sub(buf.len());
             (buf.clone(), buffer_start, cursor)
         };
 

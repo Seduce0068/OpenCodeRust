@@ -5819,42 +5819,56 @@ async fn get_file_status() -> Result<Json<Vec<FileStatusInfo>>> {
         return Ok(Json(Vec::new()));
     }
 
-    let mut files = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let status_code = &line[..2];
-        let mut path = line[3..].trim().to_string();
-        if let Some((_, renamed_to)) = path.rsplit_once(" -> ") {
-            path = renamed_to.to_string();
-        }
-
-        let staged = status_code.chars().next().unwrap_or(' ') != ' ';
-        let status_char = if staged {
-            status_code.chars().next().unwrap_or(' ')
-        } else {
-            status_code.chars().nth(1).unwrap_or(' ')
-        };
-        let status = match status_char {
-            'M' => "modified",
-            'A' => "added",
-            'D' => "deleted",
-            'R' => "renamed",
-            'C' => "copied",
-            'U' => "unmerged",
-            '?' => "untracked",
-            _ => "unknown",
-        };
-
-        files.push(FileStatusInfo {
-            path,
-            status: status.to_string(),
-            staged,
-        });
-    }
+    let files = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(parse_git_status_porcelain_line)
+        .collect();
 
     Ok(Json(files))
+}
+
+fn parse_git_status_porcelain_line(line: &str) -> Option<FileStatusInfo> {
+    // Porcelain v1 lines are `XY <path>` where X and Y are single ASCII status
+    // bytes followed by an ASCII space. Guard byte boundaries explicitly so
+    // non-ASCII or malformed lines never panic on UTF-8 slicing.
+    if line.len() < 4 || !line.is_char_boundary(2) || !line.is_char_boundary(3) {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    if !bytes[0].is_ascii() || !bytes[1].is_ascii() || bytes[2] != b' ' {
+        return None;
+    }
+
+    let status_code = &line[..2];
+    let mut path = line[3..].trim().to_string();
+    if path.is_empty() {
+        return None;
+    }
+    if let Some((_, renamed_to)) = path.rsplit_once(" -> ") {
+        path = renamed_to.to_string();
+    }
+
+    let mut chars = status_code.chars();
+    let index_char = chars.next().unwrap_or(' ');
+    let worktree_char = chars.next().unwrap_or(' ');
+    let staged = index_char != ' ';
+    let status_char = if staged { index_char } else { worktree_char };
+    let status = match status_char {
+        'M' => "modified",
+        'A' => "added",
+        'D' => "deleted",
+        'R' => "renamed",
+        'C' => "copied",
+        'U' => "unmerged",
+        '?' => "untracked",
+        _ => "unknown",
+    };
+
+    Some(FileStatusInfo {
+        path,
+        status: status.to_string(),
+        staged,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -13177,5 +13191,27 @@ mod extractor_rejection_tests {
             !source.contains(plain_query),
             "no handler may keep the plain axum::Query extractor"
         );
+    }
+
+    #[test]
+    fn parse_git_status_porcelain_line_handles_multibyte_and_malformed_lines_without_panicking() {
+        // Leading multibyte UTF-8 characters whose byte offsets 2 and 3 fall mid-character
+        // must not panic and must be skipped.
+        assert!(parse_git_status_porcelain_line("あa").is_none());
+        assert!(parse_git_status_porcelain_line("日本語パス").is_none());
+        assert!(parse_git_status_porcelain_line("MM").is_none());
+        assert!(parse_git_status_porcelain_line("M  ").is_none());
+
+        let modified = parse_git_status_porcelain_line(" M src/日本語.rs")
+            .expect("valid porcelain line with UTF-8 path");
+        assert_eq!(modified.path, "src/日本語.rs");
+        assert_eq!(modified.status, "modified");
+        assert!(!modified.staged);
+
+        let renamed = parse_git_status_porcelain_line("R  old.rs -> new.rs")
+            .expect("valid rename porcelain line");
+        assert_eq!(renamed.path, "new.rs");
+        assert_eq!(renamed.status, "renamed");
+        assert!(renamed.staged);
     }
 }

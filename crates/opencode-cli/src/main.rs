@@ -3189,7 +3189,7 @@ async fn run_non_interactive_attach(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body_preview(response, MAX_HTTP_ERROR_BODY_BYTES).await;
         anyhow::bail!("Remote run failed ({}): {}", status, body);
     }
 
@@ -4756,7 +4756,7 @@ fn detect_install_method() -> InstallMethod {
 }
 
 async fn latest_version(method: InstallMethod) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
+    let client = build_http_client()?;
 
     match method {
         InstallMethod::Brew => {
@@ -5974,14 +5974,98 @@ fn server_url(base: &str, path: &str) -> String {
     )
 }
 
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_HTTP_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_SESSION_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+
+fn build_http_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .build()?)
+}
+
+async fn read_response_text_limited(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<String> {
+    if let Some(content_length) = response.content_length() {
+        if content_length > max_bytes as u64 {
+            anyhow::bail!(
+                "HTTP response body exceeds maximum allowed size of {} bytes",
+                max_bytes
+            );
+        }
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!(
+                "HTTP response body exceeds maximum allowed size of {} bytes",
+                max_bytes
+            );
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn read_error_body_preview(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        text.push_str("... (truncated)");
+    }
+    text
+}
+
+fn read_file_to_string_limited(path: &Path, max_bytes: u64) -> anyhow::Result<String> {
+    use std::io::Read;
+
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > max_bytes {
+        anyhow::bail!("File exceeds maximum allowed size of {} bytes", max_bytes);
+    }
+
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        anyhow::bail!("File exceeds maximum allowed size of {} bytes", max_bytes);
+    }
+
+    String::from_utf8(buf).map_err(|e| anyhow::anyhow!("File is not valid UTF-8: {}", e))
+}
+
 async fn parse_http_json<T: for<'de> Deserialize<'de>>(
     response: reqwest::Response,
 ) -> anyhow::Result<T> {
     let status = response.status();
-    let body = response.text().await?;
     if !status.is_success() {
+        let body = read_error_body_preview(response, MAX_HTTP_ERROR_BODY_BYTES).await;
         anyhow::bail!("Request failed ({}): {}", status, body);
     }
+    let body = read_response_text_limited(response, MAX_HTTP_JSON_RESPONSE_BYTES).await?;
     Ok(serde_json::from_str(&body)?)
 }
 
@@ -5996,7 +6080,7 @@ fn validate_mcp_add_timeout(timeout: Option<u64>) -> anyhow::Result<()> {
 }
 
 async fn handle_mcp_command(server: String, action: McpCommands) -> anyhow::Result<()> {
-    let client = reqwest::Client::new();
+    let client = build_http_client()?;
 
     match action {
         McpCommands::List => {
@@ -6339,18 +6423,36 @@ fn safe_import_source_label(source: &str) -> String {
 
 async fn import_session_data(file_or_url: String) -> anyhow::Result<()> {
     let raw = if file_or_url.starts_with("http://") || file_or_url.starts_with("https://") {
-        let client = reqwest::Client::new();
-        let mut text = client.get(&file_or_url).send().await?.text().await?;
+        let client = build_http_client()?;
+        let response = client.get(&file_or_url).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!(
+                "Failed to fetch session data from {} (HTTP {})",
+                safe_import_source_label(&file_or_url),
+                status
+            );
+        }
+        let mut text = read_response_text_limited(response, MAX_SESSION_IMPORT_BYTES).await?;
 
         if let Some(slug) = parse_share_slug(&file_or_url) {
             if serde_json::from_str::<serde_json::Value>(&text).is_err() {
                 let share_api = format!("https://opencode.ai/api/share/{}/data", slug);
-                text = client.get(share_api).send().await?.text().await?;
+                let share_response = client.get(&share_api).send().await?;
+                let share_status = share_response.status();
+                if !share_status.is_success() {
+                    anyhow::bail!(
+                        "Failed to fetch shared session data from {} (HTTP {})",
+                        safe_import_source_label(&share_api),
+                        share_status
+                    );
+                }
+                text = read_response_text_limited(share_response, MAX_SESSION_IMPORT_BYTES).await?;
             }
         }
         text
     } else {
-        fs::read_to_string(&file_or_url)?
+        read_file_to_string_limited(Path::new(&file_or_url), MAX_SESSION_IMPORT_BYTES as u64)?
     };
     let payload: SessionImportPayload = serde_json::from_str(&raw)?;
     let entries = normalize_import_payload(payload);
@@ -10547,5 +10649,99 @@ mod tests {
         }
         // operations 配列の全エントリ（80 件）が従来どおり spec に残っていること。
         assert_eq!(count, 80, "operation 数が不変であること");
+    }
+
+    #[test]
+    fn read_file_to_string_limited_enforces_byte_cap() {
+        let unique = format!(
+            "opencode-cli-limit-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("session.json");
+        fs::write(&path, "0123456789").expect("write fixture");
+
+        let ok = read_file_to_string_limited(&path, 10).expect("exact limit should succeed");
+        assert_eq!(ok, "0123456789");
+
+        let err = read_file_to_string_limited(&path, 9)
+            .expect_err("file exceeding limit should be rejected");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "unexpected error: {}",
+            err
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_response_text_limited_and_error_preview_enforce_caps() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = if req.starts_with("GET /small ") {
+                    r#"{"ok":true}"#.to_string()
+                } else {
+                    "x".repeat(128)
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .build()
+            .expect("client");
+
+        let small_resp = client
+            .get(format!("http://{}/small", addr))
+            .send()
+            .await
+            .expect("small request");
+        let parsed: serde_json::Value = parse_http_json(small_resp)
+            .await
+            .expect("small json should parse");
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+
+        let large_resp = client
+            .get(format!("http://{}/large", addr))
+            .send()
+            .await
+            .expect("large request");
+        let err = read_response_text_limited(large_resp, 64)
+            .await
+            .expect_err("response over cap must fail");
+        assert!(err.to_string().contains("exceeds maximum allowed size"));
+
+        let preview_resp = client
+            .get(format!("http://{}/large", addr))
+            .send()
+            .await
+            .expect("preview request");
+        let preview = read_error_body_preview(preview_resp, 16).await;
+        assert_eq!(preview, format!("{}... (truncated)", "x".repeat(16)));
+
+        handle.abort();
     }
 }
