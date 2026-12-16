@@ -579,16 +579,42 @@ impl Default for InstructionLoader {
 // HTTP fetching
 // ---------------------------------------------------------------------------
 
-async fn fetch_url(url: &str) -> Result<String, reqwest::Error> {
+/// Maximum number of bytes accepted when fetching a remote instruction URL.
+const MAX_INSTRUCTION_URL_BYTES: usize = 1024 * 1024;
+
+async fn fetch_url(url: &str) -> Result<String, String> {
+    fetch_url_with_limit(url, MAX_INSTRUCTION_URL_BYTES).await
+}
+
+async fn fetch_url_with_limit(url: &str, max_bytes: usize) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
-        .build()?;
-    let resp = client.get(url).send().await?;
-    if resp.status().is_success() {
-        resp.text().await
-    } else {
-        Ok(String::new())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Ok(String::new());
     }
+    if let Some(content_length) = resp.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(format!(
+                "instruction response exceeds {max_bytes}-byte limit ({content_length} bytes)"
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "instruction response exceeds {max_bytes}-byte limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -855,5 +881,67 @@ mod tests {
         assert!(is_url("http://example.com/instructions.md"));
         assert!(!is_url("/path/to/file.md"));
         assert!(!is_url("relative/path.md"));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_url_enforces_size_limit_without_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = socket.read(&mut req_buf).await;
+            let body = "a".repeat(256);
+            let resp = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let url = format!("http://{addr}/instructions.md");
+        let err = fetch_url_with_limit(&url, 128).await.unwrap_err();
+        assert!(err.contains("128-byte limit"), "unexpected error: {err}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_url_reads_within_limit_and_does_not_follow_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Request 1: normal 200 OK within limit
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = socket.read(&mut req_buf).await;
+            let body = "hello instructions";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+
+            // Request 2: 302 redirect (must not be followed)
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut req_buf).await;
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/nope\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let url = format!("http://{addr}/ok.md");
+        let ok_body = fetch_url_with_limit(&url, 1024).await.unwrap();
+        assert_eq!(ok_body, "hello instructions");
+
+        let redir_url = format!("http://{addr}/redir.md");
+        let redir_body = fetch_url_with_limit(&redir_url, 1024).await.unwrap();
+        assert!(redir_body.is_empty());
+
+        server.await.unwrap();
     }
 }

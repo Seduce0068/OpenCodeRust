@@ -727,7 +727,8 @@ impl McpOAuthManager {
             client = client.set_client_secret(secret);
         }
 
-        let http_client = reqwest::Client::new();
+        let http_client =
+            oauth_http_client().map_err(|e| OAuthError::TokenExchange(e.to_string()))?;
 
         let resource = self.resource.read().await.as_ref().cloned();
         let mut token_request = client
@@ -744,7 +745,7 @@ impl McpOAuthManager {
             .await
             .map_err(|e| OAuthError::TokenExchange(e.to_string()))?;
 
-        self.save_token_result(&token_result).await?;
+        self.save_token_result(&token_result, None).await?;
 
         // Clean up transient state for THIS flow only. Removing the whole
         // flow record keeps a concurrent flow's verifier/state intact on disk.
@@ -800,15 +801,19 @@ impl McpOAuthManager {
             client = client.set_client_secret(secret);
         }
 
-        let http_client = reqwest::Client::new();
+        let http_client =
+            oauth_http_client().map_err(|e| OAuthError::TokenRefresh(e.to_string()))?;
 
         let token_result = client
-            .exchange_refresh_token(&RefreshToken::new(refresh))
+            .exchange_refresh_token(&RefreshToken::new(refresh.clone()))
             .request_async(&http_client)
             .await
             .map_err(|e| OAuthError::TokenRefresh(e.to_string()))?;
 
-        self.save_token_result(&token_result).await?;
+        // RFC 6749 Section 6: if the authorization server does not issue a new
+        // refresh token, retain the existing one instead of clearing it.
+        self.save_token_result(&token_result, Some(refresh.as_str()))
+            .await?;
 
         Ok(())
     }
@@ -817,6 +822,7 @@ impl McpOAuthManager {
     async fn save_token_result<EF: oauth2::ExtraTokenFields>(
         &self,
         token_result: &oauth2::StandardTokenResponse<EF, oauth2::basic::BasicTokenType>,
+        fallback_refresh_token: Option<&str>,
     ) -> Result<(), OAuthError> {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -825,7 +831,10 @@ impl McpOAuthManager {
 
         let tokens = auth::OAuthTokens {
             access_token: token_result.access_token().secret().clone(),
-            refresh_token: token_result.refresh_token().map(|t| t.secret().clone()),
+            refresh_token: token_result
+                .refresh_token()
+                .map(|t| t.secret().clone())
+                .or_else(|| fallback_refresh_token.map(str::to_string)),
             expires_at: token_result
                 .expires_in()
                 .map(|d| now_secs + d.as_secs_f64()),
@@ -1055,6 +1064,17 @@ impl Default for OAuthRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Build a bounded HTTP client for OAuth token endpoints.
+///
+/// Disables automatic redirects (per `oauth2` crate SSRF guidance) and applies
+/// an explicit request timeout so stalled token endpoints cannot hang forever.
+fn oauth_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 #[cfg(test)]
@@ -2477,5 +2497,172 @@ mod tests {
         }
         assert_eq!(hits, 2, "each forced refresh performs its own exchange");
         assert_eq!(peak, 1, "the two exchanges must not overlap");
+    }
+
+    #[tokio::test]
+    async fn refresh_token_preserves_existing_refresh_token_when_omitted_in_response() {
+        ensure_no_proxy_for_loopback();
+        let store = TestAuthFile::new("refresh-preserves-token", false);
+
+        let stored = with_isolated_store(&store, || async {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("loopback bind");
+            let addr = listener.local_addr().expect("loopback addr");
+            let token_url = format!("http://{addr}/token");
+            let server_thread = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = read_http_request(&mut stream);
+                    let body =
+                        r#"{"access_token":"new-access","token_type":"Bearer","expires_in":3600}"#;
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                }
+            });
+
+            let mcp_name = format!(
+                "preserve-server-{}",
+                PREPARE_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let config = McpOAuthConfig {
+                client_id: Some("client-1".to_string()),
+                client_secret: None,
+                auth_url: DUMMY_AUTH_URL.to_string(),
+                token_url,
+                scopes: Vec::new(),
+                redirect_uri: DUMMY_REDIRECT_URI.to_string(),
+            };
+            let manager =
+                McpOAuthManager::new(mcp_name.clone(), DUMMY_SERVER_URL.to_string(), config);
+
+            auth::try_update_tokens(
+                &mcp_name,
+                auth::OAuthTokens {
+                    access_token: "old-access".to_string(),
+                    refresh_token: Some("keep-this-refresh".to_string()),
+                    expires_at: Some(0.0),
+                    scope: None,
+                },
+                Some(DUMMY_SERVER_URL),
+            )
+            .await?;
+
+            manager.refresh_token().await?;
+            server_thread.join().expect("server thread");
+
+            let entry = auth::try_get_for_url(&mcp_name, DUMMY_SERVER_URL)
+                .await?
+                .expect("entry must exist");
+            Ok::<_, OAuthError>(entry.tokens.expect("tokens must exist"))
+        })
+        .await
+        .expect("refresh without rotated refresh_token must succeed");
+
+        assert_eq!(stored.access_token, "new-access");
+        assert_eq!(
+            stored.refresh_token.as_deref(),
+            Some("keep-this-refresh"),
+            "existing refresh_token must be retained when omitted from refresh response"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_token_does_not_follow_redirects() {
+        ensure_no_proxy_for_loopback();
+        let store = TestAuthFile::new("refresh-no-redirect", false);
+
+        let (err, target_hit) = with_isolated_store(&store, || async {
+            let target_listener = TcpListener::bind("127.0.0.1:0").expect("target bind");
+            let target_addr = target_listener.local_addr().expect("target addr");
+            target_listener
+                .set_nonblocking(true)
+                .expect("target nonblocking");
+            let target_hit = Arc::new(AtomicBool::new(false));
+            let target_hit_clone = Arc::clone(&target_hit);
+            let target_stop = Arc::new(AtomicBool::new(false));
+            let target_stop_clone = Arc::clone(&target_stop);
+            let target_thread = thread::spawn(move || {
+                while !target_stop_clone.load(Ordering::Relaxed) {
+                    match target_listener.accept() {
+                        Ok((mut stream, _)) => {
+                            target_hit_clone.store(true, Ordering::SeqCst);
+                            let _ = read_http_request(&mut stream);
+                            let body = r#"{"access_token":"leaked","token_type":"Bearer"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("redirect bind");
+            let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+            let token_url = format!("http://{redirect_addr}/token");
+            let redirect_thread = thread::spawn(move || {
+                if let Ok((mut stream, _)) = redirect_listener.accept() {
+                    let _ = read_http_request(&mut stream);
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+
+            let mcp_name = format!(
+                "redirect-server-{}",
+                PREPARE_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let config = McpOAuthConfig {
+                client_id: Some("client-1".to_string()),
+                client_secret: None,
+                auth_url: DUMMY_AUTH_URL.to_string(),
+                token_url,
+                scopes: Vec::new(),
+                redirect_uri: DUMMY_REDIRECT_URI.to_string(),
+            };
+            let manager =
+                McpOAuthManager::new(mcp_name.clone(), DUMMY_SERVER_URL.to_string(), config);
+
+            auth::try_update_tokens(
+                &mcp_name,
+                auth::OAuthTokens {
+                    access_token: "old-access".to_string(),
+                    refresh_token: Some("secret-refresh".to_string()),
+                    expires_at: Some(0.0),
+                    scope: None,
+                },
+                Some(DUMMY_SERVER_URL),
+            )
+            .await?;
+
+            let err = manager
+                .refresh_token()
+                .await
+                .expect_err("302 redirect on token endpoint must fail");
+
+            redirect_thread.join().expect("redirect thread");
+            target_stop.store(true, Ordering::Relaxed);
+            target_thread.join().expect("target thread");
+            Ok::<_, OAuthError>((err, target_hit.load(Ordering::SeqCst)))
+        })
+        .await
+        .expect("redirect test scenario must run");
+
+        assert!(matches!(err, OAuthError::TokenRefresh(_)));
+        assert!(
+            !target_hit,
+            "OAuth token HTTP client must not follow redirects"
+        );
     }
 }

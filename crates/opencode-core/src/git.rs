@@ -27,12 +27,10 @@ impl GitClient {
 
     async fn run(&self, args: &[&str]) -> anyhow::Result<(i32, String, String)> {
         let output = Command::new("git")
-            .args([
-                "--git-dir",
-                self.repository.git_directory.to_str().unwrap(),
-                "--work-tree",
-                self.repository.worktree.to_str().unwrap(),
-            ])
+            .arg("--git-dir")
+            .arg(&self.repository.git_directory)
+            .arg("--work-tree")
+            .arg(&self.repository.worktree)
             .args(args)
             .current_dir(&self.repository.worktree)
             .output()
@@ -118,5 +116,34 @@ mod tests {
 
         assert!(client.head().await.unwrap().is_some());
         assert_eq!(client.branch().await.unwrap().unwrap(), "master");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_git_operations_with_non_utf8_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempdir().unwrap();
+        let worktree = root.path().join(OsStr::from_bytes(b"repo-\xFF"));
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git_dir = worktree.join(".git");
+
+        StdCommand::new("git")
+            .arg("init")
+            .current_dir(&worktree)
+            .status()
+            .unwrap();
+
+        let repo = Repository {
+            worktree: worktree.clone(),
+            git_directory: git_dir.clone(),
+            common_directory: git_dir,
+        };
+        let client = GitClient::new(repo);
+
+        // Should not panic on non-UTF-8 worktree/git_directory paths.
+        assert_eq!(client.head().await.unwrap(), None);
+        assert!(client.branch().await.unwrap().is_some());
     }
 }
