@@ -294,7 +294,7 @@ fn split_offset(text: &str) -> Option<(&str, i32)> {
             let minutes = two_digits(&offset[colon + 1..])?;
             (hours as i32, minutes as i32)
         }
-        None if offset.len() == 4 => (
+        None if offset.len() == 4 && offset.is_ascii() => (
             two_digits(&offset[..2])? as i32,
             two_digits(&offset[2..])? as i32,
         ),
@@ -531,5 +531,12 @@ mod tests {
         assert_eq!(clip(-0.0).to_bits(), 0.0f64.to_bits());
         assert!(clip(9.0e15).is_nan());
         assert!(clip(f64::INFINITY).is_nan());
+    }
+
+    #[test]
+    fn non_ascii_four_byte_offset_returns_nan_without_panic() {
+        assert!(parse_iso("2024-01-01T00:00:00+あa").is_nan());
+        assert!(parse_iso("2024-01-01T00:00:00-éé").is_nan());
+        assert!(parse_iso("2024-01-01T00:00:00+\u{1f600}").is_nan());
     }
 }
