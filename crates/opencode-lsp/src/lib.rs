@@ -178,6 +178,104 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// 受け取った際の大量メモリ確保を防ぐ。
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// LSP ヘッダー 1 行あたりの最大バイト数（改行を含む）。
+///
+/// 改行を含まない異常な出力による無制限メモリ確保を防ぐ。
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+
+/// 1 メッセージあたりの最大ヘッダー行数（終端の空行を含む）。
+const MAX_HEADER_LINES: usize = 64;
+
+/// `touch_file` でディスクから読み込むファイルの最大バイト数。
+const MAX_TOUCH_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// `reader` から上限バイト数以内で 1 行を読み取る。
+///
+/// EOF で 1 バイトも読めなかった場合は `Ok(None)` を返し、
+/// `max_bytes` を超える行はエラーとする。
+async fn read_bounded_header_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> Result<Option<String>, LspError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = newline_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(LspError::JsonRpcError(format!(
+                    "LSP header line exceeds limit of {} bytes",
+                    max_bytes
+                )));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+
+        let take = available.len();
+        if buf.len().saturating_add(take) > max_bytes {
+            return Err(LspError::JsonRpcError(format!(
+                "LSP header line exceeds limit of {} bytes",
+                max_bytes
+            )));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(take);
+    }
+
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| LspError::JsonRpcError(format!("Invalid UTF-8 in LSP header: {}", e)))
+}
+
+/// ファイルをサイズ上限付きで UTF-8 文字列として読み込む。
+///
+/// メタデータ検査に加えて `take(max_bytes + 1)` で読み込みを制限し、
+/// 検査後にファイルが肥大化する TOCTOU でもメモリ枯渇を防ぐ。
+async fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, LspError> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(LspError::IoError)?;
+    let metadata = file.metadata().await.map_err(LspError::IoError)?;
+    if metadata.len() > max_bytes {
+        return Err(LspError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "File size {} bytes exceeds LSP touch limit of {} bytes",
+                metadata.len(),
+                max_bytes
+            ),
+        )));
+    }
+
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .map_err(LspError::IoError)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(LspError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("File exceeds LSP touch limit of {} bytes", max_bytes),
+        )));
+    }
+
+    String::from_utf8(buf).map_err(|e| {
+        LspError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("File is not valid UTF-8: {}", e),
+        ))
+    })
+}
+
 /// `reader` から LSP ベースプロトコルの 1 メッセージを読み取る。
 ///
 /// ヘッダーは空行まで読み、`Content-Length` 以外のヘッダー
@@ -186,25 +284,32 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// 整形済み JSON でありうるため、行単位には分割しない。
 ///
 /// - どのヘッダーも読まずに EOF に達した場合は `Ok(None)`（正常終了）。
-/// - `Content-Length` の欠落・不正値・上限超過、本文の途中 EOF、
-///   UTF-8 として不正な本文はエラー。
+/// - ヘッダー長・行数上限超過、`Content-Length` の欠落・不正値・矛盾・上限超過、
+///   本文の途中 EOF、UTF-8 として不正なヘッダー／本文はエラー。
 async fn read_lsp_message<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Result<Option<String>, LspError> {
     let mut content_length: Option<usize> = None;
     let mut saw_header = false;
+    let mut header_lines = 0usize;
 
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
+        let Some(line) = read_bounded_header_line(reader, MAX_HEADER_LINE_BYTES).await? else {
             if !saw_header {
                 return Ok(None);
             }
             return Err(LspError::JsonRpcError(
                 "Unexpected EOF while reading LSP headers".to_string(),
             ));
-        }
+        };
         saw_header = true;
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            return Err(LspError::JsonRpcError(format!(
+                "LSP header count exceeds limit of {} lines",
+                MAX_HEADER_LINES
+            )));
+        }
 
         // CRLF と LF のどちらの改行にも対応する。
         let line = line.trim_end_matches(['\r', '\n']);
@@ -217,6 +322,14 @@ async fn read_lsp_message<R: AsyncRead + Unpin>(
                 let len = value.trim().parse::<usize>().map_err(|e| {
                     LspError::JsonRpcError(format!("Invalid Content-Length: {}", e))
                 })?;
+                if let Some(prev) = content_length {
+                    if prev != len {
+                        return Err(LspError::JsonRpcError(format!(
+                            "Conflicting Content-Length headers: {} vs {}",
+                            prev, len
+                        )));
+                    }
+                }
                 content_length = Some(len);
             }
             // Content-Length 以外のヘッダーは無視する。
@@ -1062,9 +1175,7 @@ impl LspClientRegistry {
         wait_for_diagnostics: bool,
     ) -> Result<(), LspError> {
         let language = detect_language(path);
-        let content = tokio::fs::read_to_string(path)
-            .await
-            .map_err(LspError::IoError)?;
+        let content = read_bounded_utf8_file(path, MAX_TOUCH_FILE_BYTES).await?;
 
         let clients = self.clients.read().await;
         let matching: Vec<Arc<LspClient>> = clients
@@ -1628,5 +1739,51 @@ mod tests {
         let mut reader = BufReader::new(Cursor::new(Vec::<u8>::new()));
 
         assert!(read_lsp_message(&mut reader).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn read_message_header_line_too_long_is_error() {
+        let long_header = format!("X-Pad: {}\r\n\r\n", "a".repeat(MAX_HEADER_LINE_BYTES));
+        let mut reader = BufReader::new(Cursor::new(long_header.into_bytes()));
+
+        assert!(read_lsp_message(&mut reader).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_message_too_many_header_lines_is_error() {
+        let mut raw = String::new();
+        for i in 0..=MAX_HEADER_LINES {
+            raw.push_str(&format!("X-Extra-{}: 1\r\n", i));
+        }
+        raw.push_str("Content-Length: 2\r\n\r\n{}");
+        let mut reader = BufReader::new(Cursor::new(raw.into_bytes()));
+
+        assert!(read_lsp_message(&mut reader).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_message_conflicting_content_length_is_error() {
+        let message = "Content-Length: 2\r\nContent-Length: 4\r\n\r\n{}";
+        let mut reader = BufReader::new(Cursor::new(message.as_bytes().to_vec()));
+
+        assert!(read_lsp_message(&mut reader).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_utf8_file_enforces_limit() {
+        let dir =
+            std::env::temp_dir().join(format!("opencode-lsp-bounded-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("sample.txt");
+        std::fs::write(&file_path, "hello world").unwrap();
+
+        let ok = read_bounded_utf8_file(&file_path, 11).await.unwrap();
+        assert_eq!(ok, "hello world");
+
+        let err = read_bounded_utf8_file(&file_path, 5).await;
+        assert!(err.is_err());
+
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
