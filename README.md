@@ -8,7 +8,9 @@ tags: [project, rust, opencode]
 
 A Rust implementation of OpenCode
 
-OpenCodeRust is the Rust implementation and evolution of OpenCode. It provides
+OpenCodeRust is the Rust implementation and evolution of OpenCode.
+
+> **Fork notice**: This repository is a fork of [ChrisFeldmeier/OpenCodeRust](https://github.com/ChrisFeldmeier/OpenCodeRust), diverged substantially (TUI improvements, security hardening, dependency pinning). Upstream sync is manual; do not assume parity with upstream `main`. It provides
 a full CLI/TUI/Server workflow for local AI coding agents, session management,
 tool invocation, MCP/LSP integration, and plugin extensions.
 
@@ -31,7 +33,7 @@ tool invocation, MCP/LSP integration, and plugin extensions.
 
 ### 1. Requirements
 
-- Rust 1.97 or later (MSRV declared as `rust-version` in the workspace root `Cargo.toml`)
+- Rust 1.98 or later (MSRV declared as `rust-version` in the workspace root `Cargo.toml`)
 - Cargo
 - C compiler and build tools (`gcc` and `make`; also `pkg-config` when linking
   against a system SQLite instead of the bundled build)
