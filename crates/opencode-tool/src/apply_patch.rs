@@ -952,7 +952,12 @@ async fn process_file_patch(
             })
         }
         PatchOperation::Update | PatchOperation::Move { .. } => {
-            let old_content = tokio::fs::read_to_string(&file_path).await.map_err(|e| {
+            let old_content = crate::tool::read_file_to_string_bounded(
+                &file_path,
+                crate::tool::MAX_TOOL_FILE_READ_BYTES,
+            )
+            .await
+            .map_err(|e| {
                 ToolError::execution_with_source(format!("Failed to read file: {}", e), e)
             })?;
 
@@ -976,7 +981,12 @@ async fn process_file_patch(
             })
         }
         PatchOperation::Delete => {
-            let old_content = tokio::fs::read_to_string(&file_path).await.map_err(|e| {
+            let old_content = crate::tool::read_file_to_string_bounded(
+                &file_path,
+                crate::tool::MAX_TOOL_FILE_READ_BYTES,
+            )
+            .await
+            .map_err(|e| {
                 ToolError::execution_with_source(format!("Failed to read file: {}", e), e)
             })?;
 
@@ -1206,7 +1216,12 @@ async fn collect_lsp_diagnostics_for_targets(
                 continue;
             };
 
-            if let Ok(content) = tokio::fs::read_to_string(&path).await {
+            if let Ok(content) = crate::tool::read_file_to_string_bounded(
+                &path,
+                crate::tool::MAX_TOOL_FILE_READ_BYTES,
+            )
+            .await
+            {
                 let _ = client.open_document(&path, &content, language).await;
             }
 

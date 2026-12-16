@@ -773,7 +773,8 @@ impl SessionPrompt {
             return;
         }
 
-        let bytes = match tokio::fs::read(&file_path).await {
+        let bytes = match Self::read_file_bounded(&file_path, Self::MAX_FILE_ATTACHMENT_BYTES).await
+        {
             Ok(bytes) => bytes,
             Err(err) => {
                 msg.add_text(format!(
@@ -821,6 +822,37 @@ impl SessionPrompt {
         msg.add_text(text);
         Self::inject_instruction_prompt(msg, &file_path, Path::new(project_root));
         msg.add_file(raw_url.to_string(), filename.to_string(), mime.to_string());
+    }
+
+    const MAX_FILE_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
+
+    async fn read_file_bounded(file_path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+        let file = tokio::fs::File::open(file_path).await?;
+        let meta = file.metadata().await?;
+        if meta.len() > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "file size ({} bytes) exceeds maximum attachment limit ({} bytes)",
+                    meta.len(),
+                    max_bytes
+                ),
+            ));
+        }
+
+        let mut buf = Vec::with_capacity((meta.len().min(max_bytes) as usize).min(64 * 1024));
+        let mut reader = file.take(max_bytes.saturating_add(1));
+        reader.read_to_end(&mut buf).await?;
+        if (buf.len() as u64) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "file exceeds maximum attachment limit ({} bytes)",
+                    max_bytes
+                ),
+            ));
+        }
+        Ok(buf)
     }
 
     fn inject_instruction_prompt(msg: &mut SessionMessage, file_path: &Path, project_root: &Path) {
@@ -891,7 +923,10 @@ impl SessionPrompt {
             return None;
         }
 
-        let content = tokio::fs::read_to_string(file_path).await.ok();
+        let content = Self::read_file_bounded(file_path, Self::MAX_FILE_ATTACHMENT_BYTES)
+            .await
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
         for (_, client) in clients {
             if let Some(content) = content.as_deref() {
                 let language = opencode_lsp::detect_language(file_path);
@@ -6671,5 +6706,30 @@ mod tests {
             .do_file_time_assert(dotted)
             .await
             .expect("normalized key must match");
+    }
+
+    #[tokio::test]
+    async fn read_file_bounded_rejects_files_above_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-session-bounded-read-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let ok_path = dir.join("ok.txt");
+        let over_path = dir.join("over.txt");
+        std::fs::write(&ok_path, b"abcd").expect("write ok");
+        std::fs::write(&over_path, b"abcde").expect("write over");
+
+        let ok = SessionPrompt::read_file_bounded(&ok_path, 4)
+            .await
+            .expect("exact limit should succeed");
+        assert_eq!(ok, b"abcd");
+
+        let err = SessionPrompt::read_file_bounded(&over_path, 4)
+            .await
+            .expect_err("oversized attachment should be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
