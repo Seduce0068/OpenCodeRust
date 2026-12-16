@@ -1,8 +1,42 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::fs;
 use walkdir::WalkDir;
 
 pub struct Filesystem;
+
+/// Lexically normalizes `.` and `..` path components without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                normalized.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                normalized.push(component.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    normalized.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => {
+                normalized.push(part);
+                normal_depth += 1;
+            }
+        }
+    }
+
+    normalized
+}
 
 impl Filesystem {
     pub async fn exists<P: AsRef<Path>>(p: P) -> bool {
@@ -35,26 +69,33 @@ impl Filesystem {
     }
 
     pub fn overlaps(a: &str, b: &str) -> bool {
-        let path_a = Path::new(a);
-        let path_b = Path::new(b);
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
 
-        let rel_a = path_a.strip_prefix(path_b).unwrap_or(path_a);
-        let rel_b = path_b.strip_prefix(path_a).unwrap_or(path_b);
+        let norm_a = lexical_normalize(Path::new(a));
+        let norm_b = lexical_normalize(Path::new(b));
 
-        let rel_a_str = rel_a.to_string_lossy();
-        let rel_b_str = rel_b.to_string_lossy();
+        if norm_a.as_os_str().is_empty() || norm_b.as_os_str().is_empty() {
+            return norm_a == norm_b;
+        }
 
-        !rel_a_str.starts_with("..")
-            || !rel_b_str.starts_with("..")
-            || rel_a_str.is_empty()
-            || rel_b_str.is_empty()
+        norm_a.strip_prefix(&norm_b).is_ok() || norm_b.strip_prefix(&norm_a).is_ok()
     }
 
     pub fn contains(parent: &str, child: &str) -> bool {
-        let parent_path = Path::new(parent);
-        let child_path = Path::new(child);
+        if parent.is_empty() || child.is_empty() {
+            return false;
+        }
 
-        child_path.strip_prefix(parent_path).is_ok()
+        let norm_parent = lexical_normalize(Path::new(parent));
+        let norm_child = lexical_normalize(Path::new(child));
+
+        if norm_parent.as_os_str().is_empty() {
+            return norm_child.as_os_str().is_empty();
+        }
+
+        norm_child.strip_prefix(&norm_parent).is_ok()
     }
 
     pub async fn find_up<P: AsRef<Path>>(target: &str, start: P, stop: Option<P>) -> Vec<PathBuf> {
@@ -84,29 +125,15 @@ impl Filesystem {
     }
 
     pub async fn glob_up<P: AsRef<Path>>(pattern: &str, start: P, stop: Option<P>) -> Vec<PathBuf> {
+        let Ok(glob) = glob::Pattern::new(pattern) else {
+            return Vec::new();
+        };
+
         let mut current = start.as_ref().to_path_buf();
         let stop = stop.map(|s| s.as_ref().to_path_buf());
         let mut result = Vec::new();
 
         loop {
-            let glob = match glob::Pattern::new(pattern) {
-                Ok(g) => g,
-                Err(_) => {
-                    if let Some(ref s) = stop {
-                        if &current == s {
-                            break;
-                        }
-                    }
-                    if let Some(parent) = current.parent() {
-                        if parent == current {
-                            break;
-                        }
-                        current = parent.to_path_buf();
-                    }
-                    continue;
-                }
-            };
-
             for entry in WalkDir::new(&current)
                 .max_depth(1)
                 .follow_links(false)
@@ -177,6 +204,37 @@ mod tests {
     async fn test_find_up() {
         let results = Filesystem::find_up("Cargo.toml", ".", None).await;
         assert!(!results.is_empty());
+    }
+
+    #[test]
+    fn overlaps_rejects_disjoint_and_sibling_paths() {
+        assert!(Filesystem::overlaps("/foo/bar", "/foo/bar"));
+        assert!(Filesystem::overlaps("/foo/bar", "/foo/bar/baz"));
+        assert!(Filesystem::overlaps("/foo/bar/baz", "/foo/bar"));
+        assert!(!Filesystem::overlaps("/foo/bar", "/baz/qux"));
+        assert!(!Filesystem::overlaps("/foo/bar", "/foo/barbaz"));
+        assert!(!Filesystem::overlaps("/foo/bar", "/foo/bar/../baz"));
+        assert!(!Filesystem::overlaps("", "/foo/bar"));
+        assert!(!Filesystem::overlaps("/foo/bar", ""));
+    }
+
+    #[test]
+    fn contains_rejects_parent_traversal_and_empty_paths() {
+        assert!(Filesystem::contains("/workspace", "/workspace/src/main.rs"));
+        assert!(Filesystem::contains("/workspace", "/workspace/./src"));
+        assert!(!Filesystem::contains(
+            "/workspace",
+            "/workspace/../etc/passwd"
+        ));
+        assert!(!Filesystem::contains("/workspace", "/workspace2/file"));
+        assert!(!Filesystem::contains("", "/workspace"));
+        assert!(!Filesystem::contains("/workspace", ""));
+    }
+
+    #[tokio::test]
+    async fn glob_up_invalid_pattern_returns_immediately() {
+        let result = Filesystem::glob_up("[invalid", ".", None).await;
+        assert!(result.is_empty());
     }
 
     /// 通常ファイルの glob マッチが従来どおり機能すること。
