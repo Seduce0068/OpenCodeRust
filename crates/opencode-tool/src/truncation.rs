@@ -113,7 +113,10 @@ impl Truncate {
         let mut deleted = 0;
         let cutoff = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() - CLEANUP_RETENTION_DAYS * 24 * 60 * 60)
+            .map(|d| {
+                d.as_secs()
+                    .saturating_sub(CLEANUP_RETENTION_DAYS * 24 * 60 * 60)
+            })
             .unwrap_or(0);
 
         while let Some(entry) = entries.next_entry().await? {

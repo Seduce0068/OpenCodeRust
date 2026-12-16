@@ -11,6 +11,8 @@ const EXA_MCP_URL: &str = "https://mcp.exa.ai/mcp";
 const MAX_QUERY_CHARS: usize = 4096;
 /// 空クエリを拒否する際の固定エラー文言。クエリ値・パス・トークンを含めない。
 const INVALID_QUERY_MESSAGE: &str = "Code search query must not be empty";
+/// Exa レスポンス本文の最大受信サイズ（websearch と揃えて 5MB）。
+const MAX_RESPONSE_SIZE: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +79,39 @@ struct McpContent {
     #[serde(rename = "type")]
     content_type: String,
     text: String,
+}
+
+/// Exa レスポンス本文を `bytes_stream()` の累計で `max_bytes` 以内に制限して読む。
+/// サーバ本文（クエリの反復やトークンを含み得る）をエラー・ログへ含めない。
+async fn read_response_limited(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, ToolError> {
+    use futures::StreamExt;
+
+    if let Some(content_length) = response.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(ToolError::ExecutionError(
+                "Code search response too large (exceeds 5MB limit)".to_string(),
+            ));
+        }
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|e| ToolError::execution_with_source("Failed to read response", e))?;
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ToolError::ExecutionError(
+                "Code search response too large (exceeds 5MB limit)".to_string(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub struct CodeSearchTool;
@@ -150,8 +185,7 @@ impl CodeSearchTool {
                     )));
                 }
 
-                let response_text = response.text().await
-                    .map_err(|e| ToolError::execution_with_source("Failed to read response", e))?;
+                let response_text = read_response_limited(response, MAX_RESPONSE_SIZE).await?;
 
                 let output = parse_sse_response(&response_text)
                     .unwrap_or_else(|| {
@@ -515,6 +549,45 @@ mod tests {
         assert!(
             message.contains("500"),
             "HTTP status was not propagated: {message}"
+        );
+
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn oversized_response_is_rejected_before_buffering_unbounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await.expect("read request");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_RESPONSE_SIZE + 1
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let ctx = ToolContext::new("s".to_owned(), "m".to_owned(), "/work".to_owned());
+        let args = serde_json::json!({ "query": "react hooks" });
+        let endpoint = format!("http://127.0.0.1:{port}/mcp");
+
+        let error = CodeSearchTool::execute_with_endpoint(args, ctx, &endpoint)
+            .await
+            .expect_err("oversized response must be rejected");
+        assert!(
+            matches!(&error, ToolError::ExecutionError(_)),
+            "unexpected error variant: {error}"
+        );
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error message: {error}"
         );
 
         server.await.expect("server task");

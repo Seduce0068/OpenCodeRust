@@ -252,17 +252,21 @@ pub fn apply_interleaved_thinking(messages: &mut [Message], provider_type: Provi
 // ---------------------------------------------------------------------------
 
 pub fn extract_reasoning_from_response(content: &str) -> (Option<String>, String) {
-    let thinking_start = content.find("<thinking>");
-    let thinking_end = content.find("</thinking>");
-
-    match (thinking_start, thinking_end) {
-        (Some(start), Some(end)) if end > start => {
-            let reasoning = content[start + 10..end].trim().to_string();
-            let rest = format!("{}{}", content[..start].trim(), content[end + 11..].trim());
-            (Some(reasoning), rest)
-        }
-        _ => (None, content.to_string()),
-    }
+    let Some(start) = content.find("<thinking>") else {
+        return (None, content.to_string());
+    };
+    let after_open = start + "<thinking>".len();
+    let Some(rel_end) = content[after_open..].find("</thinking>") else {
+        return (None, content.to_string());
+    };
+    let end = after_open + rel_end;
+    let reasoning = content[after_open..end].trim().to_string();
+    let rest = format!(
+        "{}{}",
+        content[..start].trim(),
+        content[end + "</thinking>".len()..].trim()
+    );
+    (Some(reasoning), rest)
 }
 
 // ---------------------------------------------------------------------------
@@ -2031,5 +2035,13 @@ mod tests {
         assert_eq!(top_p_for_model("gemini-pro"), Some(0.95));
         assert_eq!(top_k_for_model("gemini-pro"), Some(64));
         assert!(top_k_for_model("unknown-model").is_none());
+    }
+
+    #[test]
+    fn extract_reasoning_ignores_stray_closing_tag_before_opening_tag() {
+        let input = "</thinking><thinking>real thought</thinking>final answer";
+        let (reasoning, rest) = extract_reasoning_from_response(input);
+        assert_eq!(reasoning.as_deref(), Some("real thought"));
+        assert_eq!(rest, "</thinking>final answer");
     }
 }
