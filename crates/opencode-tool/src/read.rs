@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use walkdir::WalkDir;
 
 use crate::tool::parse_usize_arg;
@@ -9,6 +10,10 @@ use crate::{Metadata, Tool, ToolContext, ToolError, ToolResult};
 
 const DEFAULT_READ_LIMIT: usize = 2000;
 const MAX_LINE_LENGTH: usize = 2000;
+/// Maximum raw file size loaded into memory by `ReadTool` (16 MiB).
+const MAX_FILE_READ_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of an instruction prompt file loaded by `ReadTool` (1 MiB).
+const MAX_INSTRUCTION_FILE_BYTES: usize = 1024 * 1024;
 
 const INSTRUCTION_FILES: &[&str] = &[
     "AGENTS.md",
@@ -208,9 +213,14 @@ impl Tool for ReadTool {
             return read_directory(&path, offset, limit, title).await;
         }
 
-        let content = fs::read(&path).await.map_err(|e| {
-            ToolError::execution_with_source(format!("Failed to read file: {}", e), e)
-        })?;
+        if metadata.len() > MAX_FILE_READ_BYTES as u64 {
+            return Err(ToolError::ExecutionError(format!(
+                "File exceeds maximum readable size of {} bytes",
+                MAX_FILE_READ_BYTES
+            )));
+        }
+
+        let content = read_file_bounded(&path, MAX_FILE_READ_BYTES).await?;
 
         let mime = detect_mime(&path);
 
@@ -569,7 +579,9 @@ async fn resolve_instruction_prompts(
         if let Some(found) = find_instruction_file(&current).await {
             let canonical = found.canonicalize().unwrap_or_else(|_| found.clone());
             if canonical != target {
-                if let Ok(content) = tokio::fs::read_to_string(&found).await {
+                if let Some(content) =
+                    read_utf8_file_bounded(&found, MAX_INSTRUCTION_FILE_BYTES).await
+                {
                     if !content.is_empty() {
                         results.push(InstructionPrompt {
                             filepath: found.to_string_lossy().to_string(),
@@ -588,7 +600,8 @@ async fn resolve_instruction_prompts(
     if let Some(found) = find_instruction_file(&root).await {
         let canonical = found.canonicalize().unwrap_or_else(|_| found.clone());
         if canonical != target {
-            if let Ok(content) = tokio::fs::read_to_string(&found).await {
+            if let Some(content) = read_utf8_file_bounded(&found, MAX_INSTRUCTION_FILE_BYTES).await
+            {
                 if !content.is_empty() {
                     results.push(InstructionPrompt {
                         filepath: found.to_string_lossy().to_string(),
@@ -600,6 +613,33 @@ async fn resolve_instruction_prompts(
     }
 
     results
+}
+
+/// Read up to `max_bytes` from `path`, failing closed if the file grows or
+/// streams past the limit (protects against oversized files and special files
+/// whose reported `metadata().len()` is 0).
+async fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ToolError> {
+    let file = fs::File::open(path)
+        .await
+        .map_err(|e| ToolError::execution_with_source(format!("Failed to read file: {}", e), e))?;
+    let mut buf = Vec::new();
+    let mut limited = file.take(max_bytes.saturating_add(1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| ToolError::execution_with_source(format!("Failed to read file: {}", e), e))?;
+    if buf.len() > max_bytes {
+        return Err(ToolError::ExecutionError(format!(
+            "File exceeds maximum readable size of {} bytes",
+            max_bytes
+        )));
+    }
+    Ok(buf)
+}
+
+async fn read_utf8_file_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    let bytes = read_file_bounded(path, max_bytes).await.ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 async fn find_instruction_file(dir: &Path) -> Option<PathBuf> {
@@ -936,5 +976,44 @@ mod tests {
     #[test]
     fn read_byte_limit_uses_shared_default() {
         assert_eq!(MAX_BYTES, 50 * 1024);
+    }
+
+    #[tokio::test]
+    async fn read_file_bounded_accepts_exact_limit_and_rejects_oversized() {
+        let dir =
+            std::env::temp_dir().join(format!("opencode-read-bound-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exact = dir.join("exact.txt");
+        let over = dir.join("over.txt");
+        std::fs::write(&exact, vec![b'a'; 16]).unwrap();
+        std::fs::write(&over, vec![b'a'; 17]).unwrap();
+
+        let ok = read_file_bounded(&exact, 16).await.unwrap();
+        assert_eq!(ok.len(), 16);
+
+        let err = read_file_bounded(&over, 16).await.unwrap_err();
+        assert!(matches!(err, ToolError::ExecutionError(_)));
+        assert!(err.to_string().contains("exceeds maximum readable size"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_utf8_file_bounded_skips_oversized_files() {
+        let dir =
+            std::env::temp_dir().join(format!("opencode-instr-bound-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_file = dir.join("ok.md");
+        let over_file = dir.join("over.md");
+        std::fs::write(&ok_file, "hello").unwrap();
+        std::fs::write(&over_file, "a".repeat(32)).unwrap();
+
+        assert_eq!(
+            read_utf8_file_bounded(&ok_file, 16).await.as_deref(),
+            Some("hello")
+        );
+        assert_eq!(read_utf8_file_bounded(&over_file, 16).await, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
