@@ -123,10 +123,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        let response = handle_request(request, &mut initialized)?;
-        let response_json = serde_json::to_string(&response)?;
-        writeln!(stdout, "{}", response_json)?;
-        stdout.flush()?;
+        let id = request.id.clone();
+        let is_notification = id.is_none();
+        match handle_request(request, &mut initialized) {
+            Ok(Some(response)) => {
+                if !is_notification {
+                    let response_json = serde_json::to_string(&response)?;
+                    writeln!(stdout, "{}", response_json)?;
+                    stdout.flush()?;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if !is_notification {
+                    send_error(&mut stdout, id, -32603, &e.to_string(), None)?;
+                }
+            }
+        }
     }
 
     Ok(())
@@ -157,7 +170,7 @@ fn send_error(
 fn handle_request(
     request: JsonRpcRequest,
     initialized: &mut bool,
-) -> Result<JsonRpcResponse, Box<dyn std::error::Error>> {
+) -> Result<Option<JsonRpcResponse>, Box<dyn std::error::Error>> {
     let id = request.id.clone();
 
     match request.method.as_str() {
@@ -165,7 +178,7 @@ fn handle_request(
             let _params: InitializeParams =
                 serde_json::from_value(request.params.unwrap_or(json!({})))?;
             *initialized = true;
-            Ok(JsonRpcResponse {
+            Ok(Some(JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id,
                 result: Some(json!(InitializeResult {
@@ -181,19 +194,14 @@ fn handle_request(
                     },
                 })),
                 error: None,
-            })
+            }))
         }
-        "initialized" => Ok(JsonRpcResponse {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            result: Some(json!({})),
-            error: None,
-        }),
+        "initialized" | "notifications/initialized" => Ok(None),
         "tools/list" => {
             if !*initialized {
-                return Ok(error_response(id, -32002, "Server not initialized"));
+                return Ok(Some(error_response(id, -32002, "Server not initialized")));
             }
-            Ok(JsonRpcResponse {
+            Ok(Some(JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id,
                 result: Some(json!({
@@ -219,11 +227,11 @@ fn handle_request(
                     ]
                 })),
                 error: None,
-            })
+            }))
         }
         "tools/call" => {
             if !*initialized {
-                return Ok(error_response(id, -32002, "Server not initialized"));
+                return Ok(Some(error_response(id, -32002, "Server not initialized")));
             }
             let params = request.params.unwrap_or(json!({}));
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -233,15 +241,15 @@ fn handle_request(
                 "local_llm_query" => call_local_llm(arguments)?,
                 "local_llm_list_models" => list_local_models()?,
                 _ => {
-                    return Ok(error_response(
+                    return Ok(Some(error_response(
                         id,
                         -32601,
                         &format!("Unknown tool: {}", tool_name),
-                    ))
+                    )))
                 }
             };
 
-            Ok(JsonRpcResponse {
+            Ok(Some(JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id,
                 result: Some(json!({
@@ -249,13 +257,13 @@ fn handle_request(
                     "isError": false
                 })),
                 error: None,
-            })
+            }))
         }
-        _ => Ok(error_response(
+        _ => Ok(Some(error_response(
             id,
             -32601,
             &format!("Method not found: {}", request.method),
-        )),
+        ))),
     }
 }
 
@@ -283,12 +291,18 @@ fn call_local_llm(args: Value) -> Result<String, Box<dyn std::error::Error>> {
         .ok_or("prompt required")?;
     let system = args.get("system").and_then(|v| v.as_str()).unwrap_or("");
 
+    if model.is_empty()
+        || model.starts_with('-')
+        || model.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("invalid model name".into());
+    }
+
     let mut cmd = Command::new("ollama");
-    cmd.args(["run", model]);
+    cmd.args(["run", model, "--", prompt]);
     if !system.is_empty() {
         cmd.env("OLLAMA_SYSTEM", system);
     }
-    cmd.arg(prompt);
 
     let output = cmd.output()?;
     if output.status.success() {
