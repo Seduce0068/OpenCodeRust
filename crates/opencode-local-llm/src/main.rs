@@ -46,6 +46,18 @@ const TOOL_CALL_LIMIT_EXCEEDED_CODE: i32 = -32000;
 /// メモリを食い潰さないための上限。
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
+/// stdin から 1 行あたりに受け付ける JSON-RPC リクエストの最大バイト数（16 MiB）。
+///
+/// 改行を含まない巨大入力や異常に長い 1 行が `BufRead::read_line` で
+/// メモリを際限なく消費するのを防ぐ。
+const MAX_INPUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// stdin 読み取りスレッドからメインループへ渡す入力チャネルの有界容量。
+const INPUT_CHANNEL_CAPACITY: usize = 64;
+
+/// JSON-RPC 2.0 Invalid Request エラーコード（上限超過の入力行に使用）。
+const INVALID_REQUEST_CODE: i32 = -32600;
+
 /// model 名の最大長（文字数）。
 const MAX_MODEL_NAME_CHARS: usize = 256;
 
@@ -294,24 +306,87 @@ struct Tool {
     input_schema: Value,
 }
 
+/// stdin から 1 行単位で読み取った結果。
+#[derive(Debug, PartialEq, Eq)]
+enum InputLine {
+    /// 上限以内の有効な UTF-8 行。
+    Line(String),
+    /// 1 行が [`MAX_INPUT_LINE_BYTES`] を超過した（残りは改行まで読み捨て済み）。
+    TooLarge,
+    /// 有効な UTF-8 ではないバイト列を含んでいた。
+    InvalidUtf8,
+}
+
+/// 改行または EOF までの 1 行を最大 `limit` バイトで読み取る。
+///
+/// 1 行が `limit` を超えた場合は蓄積済みバッファを即座に解放し、次の改行
+/// （または EOF）までを読み捨てて [`InputLine::TooLarge`] を返す。これにより
+/// 巨大入力によるメモリ枯渇を防ぎつつ、後続の正常な JSON-RPC 行を継続処理できる。
+fn read_line_limited<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<InputLine>> {
+    let mut buf = Vec::new();
+    let mut seen_any = false;
+    let mut too_large = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if !seen_any {
+                return Ok(None);
+            }
+            if too_large {
+                return Ok(Some(InputLine::TooLarge));
+            }
+            return Ok(Some(match String::from_utf8(buf) {
+                Ok(line) => InputLine::Line(line),
+                Err(_) => InputLine::InvalidUtf8,
+            }));
+        }
+
+        seen_any = true;
+        let (chunk_len, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+
+        if !too_large {
+            if buf.len().saturating_add(chunk_len) > limit {
+                too_large = true;
+                buf.clear();
+                buf.shrink_to_fit();
+            } else {
+                buf.extend_from_slice(&available[..chunk_len]);
+            }
+        }
+
+        reader.consume(chunk_len);
+
+        if found_newline {
+            if too_large {
+                return Ok(Some(InputLine::TooLarge));
+            }
+            return Ok(Some(match String::from_utf8(buf) {
+                Ok(line) => InputLine::Line(line),
+                Err(_) => InputLine::InvalidUtf8,
+            }));
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (line_tx, line_rx) = mpsc::unbounded_channel::<String>();
+    let (line_tx, line_rx) = mpsc::channel::<InputLine>(INPUT_CHANNEL_CAPACITY);
 
     // stdin のブロッキング読み取りを専用スレッドへ退避する。通常スレッドなので
-    // main が戻った時点でプロセスは終了し、shutdown 時に read_line の待機が
-    // 終了を妨げない。行はチャネルへ渡し、ループ側は select! で推論完了と
-    // 新着リクエストを等しく監視する。
+    // main が戻った時点でプロセスは終了し、shutdown 時に読み取り待機が
+    // 終了を妨げない。1 行上限付きで読み取り、有界チャネルでループへ渡す。
     let _stdin_reader = std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut reader = BufReader::new(stdin.lock());
-        let mut line = String::new();
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break, // EOF
-                Ok(_) => {
-                    if line_tx.send(line.clone()).is_err() {
+            match read_line_limited(&mut reader, MAX_INPUT_LINE_BYTES) {
+                Ok(None) => break, // EOF
+                Ok(Some(item)) => {
+                    if line_tx.blocking_send(item).is_err() {
                         break;
                     }
                 }
@@ -323,7 +398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
 
-    serve_requests(
+    serve_input_lines(
         line_rx,
         |response: JsonRpcResponse| {
             let json = serde_json::to_string(&response).map_err(|_| {
@@ -351,8 +426,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// 保持したまま多重化されるため、完了順が入れ替わっても対応が崩れない。
 /// `shutdown` / `initialize` / `tools/list` は推論の完了を待たずに処理され、
 /// `shutdown` を受け取った時点で未完了タスクを abort してループを抜ける。
+#[cfg(test)]
 async fn serve_requests<F, Fut>(
     mut requests: mpsc::UnboundedReceiver<String>,
+    emit: impl FnMut(JsonRpcResponse) -> io::Result<()>,
+    run_tool_call: F,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    F: Fn(JsonRpcRequest, bool) -> Fut,
+    Fut: Future<Output = JsonRpcResponse> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<InputLine>(INPUT_CHANNEL_CAPACITY);
+    let forwarder = tokio::spawn(async move {
+        while let Some(line) = requests.recv().await {
+            if tx.send(InputLine::Line(line)).await.is_err() {
+                break;
+            }
+        }
+    });
+    let result = serve_input_lines(rx, emit, run_tool_call).await;
+    forwarder.abort();
+    result
+}
+
+async fn serve_input_lines<F, Fut>(
+    mut requests: mpsc::Receiver<InputLine>,
     mut emit: impl FnMut(JsonRpcResponse) -> io::Result<()>,
     run_tool_call: F,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
@@ -389,10 +487,28 @@ where
             }
 
             maybe_line = requests.recv(), if !input_closed => {
-                let Some(line) = maybe_line else {
+                let Some(item) = maybe_line else {
                     // 入力終了。以降は未完了タスクのレスポンスだけを待つ。
                     input_closed = true;
                     continue;
+                };
+
+                let line = match item {
+                    InputLine::Line(line) => {
+                        if line.len() > MAX_INPUT_LINE_BYTES {
+                            emit(request_too_large_response())?;
+                            continue;
+                        }
+                        line
+                    }
+                    InputLine::TooLarge => {
+                        emit(request_too_large_response())?;
+                        continue;
+                    }
+                    InputLine::InvalidUtf8 => {
+                        emit(parse_error_response())?;
+                        continue;
+                    }
                 };
 
                 let trimmed = line.trim();
@@ -488,6 +604,20 @@ fn parse_error_response() -> JsonRpcResponse {
             code: -32700,
             message: "Parse error".to_string(),
             data: Some(json!("invalid JSON-RPC request")),
+        }),
+    }
+}
+
+/// 入力行が [`MAX_INPUT_LINE_BYTES`] を超過した場合の固定エラーレスポンス。
+fn request_too_large_response() -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id: None,
+        result: None,
+        error: Some(JsonRpcError {
+            code: INVALID_REQUEST_CODE,
+            message: "Invalid Request".to_string(),
+            data: Some(json!("request line exceeds 16 MiB limit")),
         }),
     }
 }
@@ -1273,5 +1403,109 @@ mod tests {
             .expect("server must exit after EOF")
             .expect("serve_requests must succeed")
             .expect("inner result must succeed");
+    }
+
+    #[test]
+    fn read_line_limited_accepts_lines_up_to_exact_limit_and_eof() {
+        let mut cursor = io::Cursor::new(b"abcd\nefgh".as_slice());
+        assert_eq!(
+            read_line_limited(&mut cursor, 5).expect("first line"),
+            Some(InputLine::Line("abcd\n".to_string()))
+        );
+        assert_eq!(
+            read_line_limited(&mut cursor, 4).expect("eof line"),
+            Some(InputLine::Line("efgh".to_string()))
+        );
+        assert_eq!(read_line_limited(&mut cursor, 4).expect("eof"), None);
+    }
+
+    #[test]
+    fn read_line_limited_discards_oversized_line_and_recovers_next_line() {
+        let mut data = vec![b'x'; 200];
+        data.push(b'\n');
+        data.extend_from_slice(b"{\"ok\":true}\n");
+        let mut cursor = io::Cursor::new(data);
+
+        assert_eq!(
+            read_line_limited(&mut cursor, 32).expect("oversized line"),
+            Some(InputLine::TooLarge)
+        );
+        assert_eq!(
+            read_line_limited(&mut cursor, 32).expect("next line"),
+            Some(InputLine::Line("{\"ok\":true}\n".to_string()))
+        );
+        assert_eq!(read_line_limited(&mut cursor, 32).expect("eof"), None);
+    }
+
+    #[test]
+    fn read_line_limited_handles_oversized_line_without_trailing_newline() {
+        let data = vec![b'a'; 64];
+        let mut cursor = io::Cursor::new(data);
+
+        assert_eq!(
+            read_line_limited(&mut cursor, 16).expect("oversized eof line"),
+            Some(InputLine::TooLarge)
+        );
+        assert_eq!(read_line_limited(&mut cursor, 16).expect("eof"), None);
+    }
+
+    #[test]
+    fn read_line_limited_reports_invalid_utf8_without_stopping_stream() {
+        let mut data = vec![0xff, 0xfe, b'\n'];
+        data.extend_from_slice(b"valid\n");
+        let mut cursor = io::Cursor::new(data);
+
+        assert_eq!(
+            read_line_limited(&mut cursor, 64).expect("invalid utf8"),
+            Some(InputLine::InvalidUtf8)
+        );
+        assert_eq!(
+            read_line_limited(&mut cursor, 64).expect("valid line"),
+            Some(InputLine::Line("valid\n".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_input_lines_rejects_too_large_and_continues_processing() {
+        let (tx, rx) = mpsc::channel::<InputLine>(8);
+        let (emit_tx, mut emit_rx) = mpsc::unbounded_channel::<JsonRpcResponse>();
+
+        tx.send(InputLine::TooLarge).await.expect("send too large");
+        tx.send(InputLine::InvalidUtf8)
+            .await
+            .expect("send invalid utf8");
+        tx.send(InputLine::Line(initialize_line(7)))
+            .await
+            .expect("send initialize");
+        drop(tx);
+
+        serve_input_lines(
+            rx,
+            |response: JsonRpcResponse| {
+                emit_tx
+                    .send(response)
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "receiver closed"))
+            },
+            |request: JsonRpcRequest, _initialized: bool| async move {
+                error_response(request.id, -32603, "unexpected tool call")
+            },
+        )
+        .await
+        .expect("serve_input_lines must succeed");
+
+        let too_large = next_response(&mut emit_rx).await;
+        assert_eq!(too_large.id, None);
+        assert_eq!(
+            too_large.error.as_ref().map(|e| e.code),
+            Some(INVALID_REQUEST_CODE)
+        );
+
+        let invalid_utf8 = next_response(&mut emit_rx).await;
+        assert_eq!(invalid_utf8.id, None);
+        assert_eq!(invalid_utf8.error.as_ref().map(|e| e.code), Some(-32700));
+
+        let init = next_response(&mut emit_rx).await;
+        assert_eq!(init.id, Some(json!(7)));
+        assert!(init.result.is_some());
     }
 }
