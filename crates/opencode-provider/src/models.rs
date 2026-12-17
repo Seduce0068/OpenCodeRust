@@ -222,13 +222,40 @@ impl ModelsRegistry {
         Some(parsed)
     }
 
+    async fn read_bounded_response(
+        response: reqwest::Response,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, &'static str> {
+        use futures::StreamExt;
+
+        if let Some(content_length) = response.content_length() {
+            if content_length > max_bytes {
+                return Err("size_limit");
+            }
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| "read_error")?;
+            if (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                return Err("size_limit");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     async fn fetch(&self) -> ModelsData {
+        let url = format!("{}/api.json", MODELS_DEV_URL);
+        self.fetch_from_url(&url).await
+    }
+
+    async fn fetch_from_url(&self, url: &str) -> ModelsData {
         if self.failure_cache_active().await {
             tracing::debug!("models.dev fetch skipped: failure cache is active");
             return HashMap::new();
         }
-
-        let url = format!("{}/api.json", MODELS_DEV_URL);
 
         // 接続タイムアウトを明示しつつ、既存のリクエストタイムアウト 10 秒を維持する。
         let client = crate::provider::build_http_client(
@@ -238,22 +265,27 @@ impl ModelsRegistry {
         .unwrap_or_else(|_| reqwest::Client::new());
 
         match client
-            .get(&url)
+            .get(url)
             .header("User-Agent", "opencode-rust")
             .timeout(Duration::from_secs(10))
             .send()
             .await
         {
-            Ok(response) if response.status().is_success() => match response.bytes().await {
-                Ok(body) => {
-                    if let Some(parsed) = self.accept_remote_body(&body).await {
-                        return parsed;
+            Ok(response) if response.status().is_success() => {
+                match Self::read_bounded_response(response, MAX_REMOTE_JSON_BYTES).await {
+                    Ok(body) => {
+                        if let Some(parsed) = self.accept_remote_body(&body).await {
+                            return parsed;
+                        }
+                    }
+                    Err("size_limit") => {
+                        tracing::warn!("models.dev response exceeds size limit; rejecting");
+                    }
+                    Err(_) => {
+                        tracing::warn!("failed to read models.dev response body");
                     }
                 }
-                Err(_) => {
-                    tracing::warn!("failed to read models.dev response body");
-                }
-            },
+            }
             Ok(response) => {
                 tracing::warn!(
                     status = response.status().as_u16(),
@@ -632,6 +664,43 @@ mod tests {
         assert!(registry.data.read().await.is_some());
         assert!(!registry.failure_cache_active().await);
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_from_url_rejects_oversized_content_length_before_reading() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut req = [0u8; 4096];
+            let _ = socket.read(&mut req).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_REMOTE_JSON_BYTES + 1
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-models-stream-limit-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = ModelsRegistry::new(dir.join("models.json"));
+
+        let data = registry
+            .fetch_from_url(&format!("http://127.0.0.1:{port}/api.json"))
+            .await;
+        assert!(data.is_empty());
+        assert!(registry.failure_cache_active().await);
+
+        server.await.expect("server task");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
