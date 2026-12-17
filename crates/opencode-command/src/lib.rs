@@ -8,7 +8,11 @@
 use opencode_plugin::{HookContext, HookEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Maximum size of a custom command `.md` file loaded from `.opencode/commands/` (1 MiB).
+const MAX_COMMAND_FILE_BYTES: usize = 1024 * 1024;
 
 /// Domain error produced by the command system.
 ///
@@ -184,25 +188,41 @@ impl CommandRegistry {
             return Ok(());
         }
 
-        let pattern = commands_dir.join("*.md");
-        let pattern_str = pattern.to_string_lossy();
+        let entries =
+            std::fs::read_dir(&commands_dir).map_err(|source| CommandError::ReadFile {
+                path: commands_dir.clone(),
+                source,
+            })?;
 
-        for entry in glob::glob(&pattern_str).map_err(|source| CommandError::InvalidPattern {
-            pattern: pattern_str.to_string(),
-            source,
-        })? {
-            let path = entry.map_err(|source| CommandError::DirectoryEntry { source })?;
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| CommandError::ReadFile {
+                path: commands_dir.clone(),
+                source,
+            })?;
+            let file_type = entry.file_type().map_err(|source| CommandError::ReadFile {
+                path: entry.path(),
+                source,
+            })?;
+            if !file_type.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+                continue;
+            }
+            paths.push(path);
+        }
+        paths.sort();
+
+        for path in paths {
             let name = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("unknown")
                 .to_string();
 
-            let template =
-                std::fs::read_to_string(&path).map_err(|source| CommandError::ReadFile {
-                    path: path.clone(),
-                    source,
-                })?;
+            let template = read_command_file_bounded(&path, MAX_COMMAND_FILE_BYTES)?;
             let description = extract_description(&template)
                 .unwrap_or_else(|| format!("Custom command: {}", name));
 
@@ -366,6 +386,36 @@ impl Default for CommandRegistry {
     }
 }
 
+fn read_command_file_bounded(path: &Path, max_bytes: usize) -> Result<String, CommandError> {
+    let file = std::fs::File::open(path).map_err(|source| CommandError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|source| CommandError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if buf.len() > max_bytes {
+        return Err(CommandError::ReadFile {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "command file exceeds maximum readable size of {} bytes",
+                    max_bytes
+                ),
+            ),
+        });
+    }
+    String::from_utf8(buf).map_err(|err| CommandError::ReadFile {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+    })
+}
+
 /// Extract description from markdown (first line after # if present)
 fn extract_description(content: &str) -> Option<String> {
     let lines: Vec<&str> = content.lines().collect();
@@ -440,5 +490,47 @@ mod tests {
             .and_then(|source| source.downcast_ref::<std::io::Error>())
             .expect("io error must remain reachable through source()");
         assert_eq!(io_error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn test_load_from_directory_handles_glob_metacharacters_in_path() {
+        let base =
+            std::env::temp_dir().join(format!("opencode-cmd-[bracket]-{}", std::process::id()));
+        let cmd_dir = base.join(".opencode/commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::write(
+            cmd_dir.join("hello.md"),
+            "# Say hello
+Hi $1",
+        )
+        .unwrap();
+
+        let mut registry = CommandRegistry::new();
+        registry.load_from_directory(&base).unwrap();
+        let cmd = registry.get("hello").expect("command should be loaded");
+        assert_eq!(cmd.description, "Say hello");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_load_from_directory_rejects_oversized_command_file() {
+        let base =
+            std::env::temp_dir().join(format!("opencode-cmd-oversized-{}", std::process::id()));
+        let cmd_dir = base.join(".opencode/commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::write(
+            cmd_dir.join("huge.md"),
+            "a".repeat(MAX_COMMAND_FILE_BYTES + 1),
+        )
+        .unwrap();
+
+        let mut registry = CommandRegistry::new();
+        let err = registry
+            .load_from_directory(&base)
+            .expect_err("oversized command file must fail");
+        assert!(matches!(err, CommandError::ReadFile { .. }));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

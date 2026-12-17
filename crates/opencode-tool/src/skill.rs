@@ -2,11 +2,15 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use crate::{PermissionRequest, Tool, ToolContext, ToolError, ToolResult};
 use opencode_config::load_config;
+
+/// Maximum size of a `SKILL.md` file loaded during discovery (1 MiB).
+const MAX_SKILL_FILE_BYTES: usize = 1024 * 1024;
 
 pub struct SkillTool;
 
@@ -141,8 +145,20 @@ fn parse_frontmatter_value(frontmatter: &str, key: &str) -> Option<String> {
     None
 }
 
+fn read_skill_file_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn parse_skill_file(path: &Path) -> Option<SkillInfo> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = read_skill_file_bounded(path, MAX_SKILL_FILE_BYTES)?;
     // CRLF はまず LF へ寄せ、残った CR 単独（旧 Mac 形式）も LF として扱う。
     // これにより "---\rname: ...\r---" のような 1 行化を防ぐ。
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
@@ -706,5 +722,37 @@ custom content
 
         let contents: Vec<&str> = skills.iter().map(|s| s.content.as_str()).collect();
         assert!(contents.iter().all(|c| !c.contains("TOP_SECRET")));
+    }
+
+    #[test]
+    fn read_skill_file_bounded_rejects_oversized_skill() {
+        let dir = tempdir().unwrap();
+        let small = dir.path().join("small.md");
+        let large = dir.path().join("large.md");
+        fs::write(
+            &small,
+            "---
+name: ok
+description: d
+---
+body
+",
+        )
+        .unwrap();
+        fs::write(
+            &large,
+            format!(
+                "---
+name: big
+description: d
+---
+{}",
+                "x".repeat(MAX_SKILL_FILE_BYTES + 1)
+            ),
+        )
+        .unwrap();
+
+        assert!(parse_skill_file(&small).is_some());
+        assert!(parse_skill_file(&large).is_none());
     }
 }
