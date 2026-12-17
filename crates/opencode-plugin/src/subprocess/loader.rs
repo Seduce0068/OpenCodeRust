@@ -636,6 +636,36 @@ fn write_temp_then_replace(
 /// symlink) and still has the exact content hash we wrote. Any mismatch aborts
 /// startup instead of handing arbitrary TypeScript to a `--allow-all` runtime.
 /// No file content is logged — only the cache path is reported on failure.
+const MAX_PLUGIN_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
+
+fn read_bytes_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file size ({} bytes) exceeds limit ({} bytes)",
+                meta.len(),
+                max_bytes
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len().min(max_bytes) as usize).min(64 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds limit ({} bytes)", max_bytes),
+        ));
+    }
+    Ok(buf)
+}
+
 fn verify_script(path: &Path, expected_hash: [u8; 32]) -> Result<(), PluginLoaderError> {
     let meta = std::fs::symlink_metadata(path)?;
     let file_type = meta.file_type();
@@ -645,7 +675,20 @@ fn verify_script(path: &Path, expected_hash: [u8; 32]) -> Result<(), PluginLoade
     if !file_type.is_file() {
         return Err(PluginLoaderError::ScriptNotRegularFile(path.to_path_buf()));
     }
-    let bytes = std::fs::read(path)?;
+    if meta.len() > MAX_PLUGIN_SCRIPT_BYTES {
+        return Err(PluginLoaderError::ScriptVerificationFailed(
+            path.to_path_buf(),
+        ));
+    }
+    let bytes = match read_bytes_bounded(path, MAX_PLUGIN_SCRIPT_BYTES) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(PluginLoaderError::ScriptVerificationFailed(
+                path.to_path_buf(),
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
     if script_hash(&bytes) != expected_hash {
         return Err(PluginLoaderError::ScriptVerificationFailed(
             path.to_path_buf(),
@@ -776,7 +819,10 @@ fn read_validated_deps(pkg_json: &Path) -> Map<String, Value> {
     if !pkg_json.exists() {
         return deps;
     }
-    let Ok(content) = std::fs::read_to_string(pkg_json) else {
+    let Ok(bytes) = read_bytes_bounded(pkg_json, MAX_PACKAGE_JSON_BYTES) else {
+        return deps;
+    };
+    let Ok(content) = String::from_utf8(bytes) else {
         return deps;
     };
     let Ok(existing) = serde_json::from_str::<Value>(&content) else {
@@ -1849,6 +1895,33 @@ mod tests {
 
         loader.shutdown_all().await;
         assert!(loader.clients().await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bytes_bounded_enforces_limit() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-plugin-bounded-read-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let small = dir.join("small.txt");
+        let large = dir.join("large.txt");
+        std::fs::write(&small, b"hello").expect("write small");
+        std::fs::write(&large, b"hello!").expect("write large");
+
+        assert_eq!(
+            read_bytes_bounded(&small, 5).expect("exact limit"),
+            b"hello"
+        );
+        let err = read_bytes_bounded(&large, 5).expect_err("over limit");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

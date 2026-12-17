@@ -34,8 +34,46 @@ fn get_file_locks() -> Arc<std::sync::Mutex<FileLockMap>> {
 /// `with_file_lock` の呼び出し中は `Arc` が必ず 1 つ以上生きているため、
 /// 実行中・待機中の filepath が誤って削除されることはない。
 /// filepath 自身はログにもエラーにも出さない。
+/// Upper bound (16 MiB) for file reads performed by edit/write/patch tools.
+pub(crate) const MAX_TOOL_FILE_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a UTF-8 text file up to `max_bytes` bytes using both a metadata fast-path
+/// and `AsyncReadExt::take(max_bytes + 1)` to guard against TOCTOU growth and
+/// special files whose reported length is 0.
+pub(crate) async fn read_file_to_string_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+
+    let file = tokio::fs::File::open(path).await?;
+    let meta = file.metadata().await?;
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file size ({} bytes) exceeds maximum allowed limit ({} bytes)",
+                meta.len(),
+                max_bytes
+            ),
+        ));
+    }
+
+    let mut buf = Vec::with_capacity((meta.len().min(max_bytes) as usize).min(64 * 1024));
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    reader.read_to_end(&mut buf).await?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed limit ({} bytes)", max_bytes),
+        ));
+    }
+
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 fn prune_dead_file_locks(locks: &std::sync::Mutex<FileLockMap>) {
-    let mut guard = locks.lock().unwrap();
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|_, weak| weak.strong_count() > 0);
 }
 
@@ -46,7 +84,7 @@ where
 {
     let lock: Arc<Mutex<()>> = {
         let locks = get_file_locks();
-        let mut locks_guard = locks.lock().unwrap();
+        let mut locks_guard = locks.lock().unwrap_or_else(|e| e.into_inner());
         match locks_guard.get(filepath).and_then(|weak| weak.upgrade()) {
             Some(existing) => existing,
             None => {
@@ -1142,5 +1180,30 @@ mod tests {
             "all callers for one filepath must share a single mutex"
         );
         assert_eq!(count_file_lock_entries(&path), 0);
+    }
+
+    #[tokio::test]
+    async fn read_file_to_string_bounded_accepts_within_limit_and_rejects_oversized() {
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-tool-bounded-read-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let exact_path = dir.join("exact.txt");
+        let over_path = dir.join("over.txt");
+        std::fs::write(&exact_path, "12345678").expect("write exact");
+        std::fs::write(&over_path, "123456789").expect("write over");
+
+        let ok = read_file_to_string_bounded(&exact_path, 8)
+            .await
+            .expect("exact limit should succeed");
+        assert_eq!(ok, "12345678");
+
+        let err = read_file_to_string_bounded(&over_path, 8)
+            .await
+            .expect_err("oversized file should be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

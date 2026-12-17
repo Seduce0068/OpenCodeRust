@@ -136,7 +136,12 @@ impl Tool for MultiEditTool {
             let edits = file_edit.edits;
 
             let file_edits = with_file_lock(&path_str, || async move {
-                let content = tokio::fs::read_to_string(&path_clone).await.map_err(|e| {
+                let content = crate::tool::read_file_to_string_bounded(
+                    &path_clone,
+                    crate::tool::MAX_TOOL_FILE_READ_BYTES,
+                )
+                .await
+                .map_err(|e| {
                     ToolError::execution_with_source(format!("Failed to read file: {}", e), e)
                 })?;
 

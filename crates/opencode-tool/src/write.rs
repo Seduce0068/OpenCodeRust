@@ -138,7 +138,12 @@ impl Tool for WriteTool {
             // 既存ファイルが非 UTF-8 等の理由で読めない場合、空文字として扱うと
             // 「新規作成」として無警告に上書きされる。EditTool と同じく伝播する（R4）。
             let old_content = if exists {
-                fs::read_to_string(&path_clone).await.map_err(|e| {
+                crate::tool::read_file_to_string_bounded(
+                    &path_clone,
+                    crate::tool::MAX_TOOL_FILE_READ_BYTES,
+                )
+                .await
+                .map_err(|e| {
                     ToolError::execution_with_source(format!("Failed to read file: {}", e), e)
                 })?
             } else {
@@ -346,7 +351,9 @@ async fn get_lsp_diagnostics_impl(
     };
 
     // Open/refresh the written file so the LSP re-publishes diagnostics
-    if let Ok(content) = tokio::fs::read_to_string(path).await {
+    if let Ok(content) =
+        crate::tool::read_file_to_string_bounded(path, crate::tool::MAX_TOOL_FILE_READ_BYTES).await
+    {
         let _ = client.open_document(path, &content, language).await;
     }
 

@@ -163,7 +163,12 @@ impl Tool for EditTool {
             // 既存の「old_string が空なら新規作成」経路を従来どおり通す。
             // 既存ファイルの読取りエラーは従来どおり伝播させる。
             let content = if existed {
-                fs::read_to_string(&path_clone).await.map_err(|e| {
+                crate::tool::read_file_to_string_bounded(
+                    &path_clone,
+                    crate::tool::MAX_TOOL_FILE_READ_BYTES,
+                )
+                .await
+                .map_err(|e| {
                     ToolError::execution_with_source(format!("Failed to read file: {}", e), e)
                 })?
             } else {
@@ -420,7 +425,12 @@ async fn get_lsp_diagnostics_impl_with_meta(
 
     match client {
         Some(client) => {
-            if let Ok(content) = tokio::fs::read_to_string(path).await {
+            if let Ok(content) = crate::tool::read_file_to_string_bounded(
+                path,
+                crate::tool::MAX_TOOL_FILE_READ_BYTES,
+            )
+            .await
+            {
                 let _ = client.open_document(path, &content, language).await;
 
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
