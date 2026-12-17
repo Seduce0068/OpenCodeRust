@@ -9,8 +9,52 @@ use jsonc_parser::{parse_to_serde_value, ParseOptions};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// Maximum byte size of a single JSONC/TOML config file or inline config payload (8 MiB).
+const MAX_CONFIG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum byte size of a single `{file:...}` referenced file (1 MiB).
+const MAX_FILE_REFERENCE_BYTES: u64 = 1024 * 1024;
+/// Maximum byte size of a Markdown command or agent definition file (1 MiB).
+const MAX_MARKDOWN_CONFIG_BYTES: u64 = 1024 * 1024;
+/// Maximum cumulative byte size after expanding `{file:...}` references (16 MiB).
+const MAX_EXPANDED_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a UTF-8 file with a strict byte ceiling.
+///
+/// Rejects oversized regular files up front via metadata, and also caps reads
+/// via `Read::take(max_bytes + 1)` so special files (e.g. FIFOs or `/dev/zero`)
+/// cannot exhaust memory. Error messages deliberately omit paths and contents.
+fn read_to_string_limited(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let file = fs::File::open(path)?;
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "file exceeds maximum allowed size",
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file did not contain valid UTF-8",
+        )
+    })
+}
 
 pub struct ConfigLoader {
     config: Config,
@@ -44,6 +88,9 @@ impl ConfigLoader {
     }
 
     pub fn load_from_str(&mut self, content: &str) -> Result<()> {
+        if content.len() as u64 > MAX_CONFIG_FILE_BYTES {
+            anyhow::bail!("Config content exceeds maximum allowed size");
+        }
         // Inline config (OPENCODE_CONFIG_CONTENT) must go through the same
         // placeholder expansion as file-based config. Relative `{file:...}`
         // references resolve against the current directory. No value or path
@@ -75,8 +122,8 @@ impl ConfigLoader {
         }
 
         // パスにはユーザー識別子が含まれ得るためエラーへ埋め込まない。
-        let content =
-            fs::read_to_string(path).with_context(|| "Failed to read config file".to_string())?;
+        let content = read_to_string_limited(path, MAX_CONFIG_FILE_BYTES)
+            .with_context(|| "Failed to read config file".to_string())?;
 
         // `{env:VAR}` resolves from the merged top-level `env` map first
         // (config-scoped values, including this file's own `env` object), then
@@ -479,7 +526,7 @@ fn migrate_legacy_toml_config(config_dir: &Path, config: &mut Config) -> Option<
         return None;
     }
 
-    let content = match fs::read_to_string(&legacy_path) {
+    let content = match read_to_string_limited(&legacy_path, MAX_CONFIG_FILE_BYTES) {
         Ok(content) => content,
         Err(error) => {
             tracing::warn!(
@@ -1013,6 +1060,32 @@ fn is_inside_comment(text: &str, pos: usize) -> bool {
 /// by `substitute_env_vars`, so every control character (including `\b`, `\f`
 /// and NUL) is escaped and the expanded config stays parseable.
 fn resolve_file_references(text: &str, base_dir: &Path) -> Result<String> {
+    resolve_file_references_with_limits(
+        text,
+        base_dir,
+        MAX_FILE_REFERENCE_BYTES,
+        MAX_EXPANDED_CONFIG_BYTES,
+    )
+}
+
+fn push_str_bounded(result: &mut String, piece: &str, max_expanded_bytes: usize) -> Result<()> {
+    if result.len().saturating_add(piece.len()) > max_expanded_bytes {
+        anyhow::bail!("expanded config exceeds maximum allowed size");
+    }
+    result.push_str(piece);
+    Ok(())
+}
+
+fn resolve_file_references_with_limits(
+    text: &str,
+    base_dir: &Path,
+    max_file_bytes: u64,
+    max_expanded_bytes: usize,
+) -> Result<String> {
+    if text.len() > max_expanded_bytes {
+        anyhow::bail!("expanded config exceeds maximum allowed size");
+    }
+
     let re = regex::Regex::new(r"\{file:([^}]+)\}").unwrap();
 
     // Collect ranges first to avoid borrowing `text` while rebuilding it.
@@ -1029,15 +1102,15 @@ fn resolve_file_references(text: &str, base_dir: &Path) -> Result<String> {
         })
         .collect();
 
-    let mut result = String::with_capacity(text.len());
+    let mut result = String::with_capacity(text.len().min(max_expanded_bytes));
     let mut cursor = 0usize;
 
     for (start, end, full_match, file_path_str) in matches {
-        result.push_str(&text[cursor..start]);
+        push_str_bounded(&mut result, &text[cursor..start], max_expanded_bytes)?;
         cursor = end;
 
         if is_inside_comment(text, start) {
-            result.push_str(&full_match);
+            push_str_bounded(&mut result, &full_match, max_expanded_bytes)?;
             continue;
         }
 
@@ -1053,8 +1126,8 @@ fn resolve_file_references(text: &str, base_dir: &Path) -> Result<String> {
 
         // 参照トークンにも解決先パスにもユーザー識別子が含まれ得るため、
         // エラーへは埋め込まず固定文言のみを返す。ファイル本文も出さない。
-        let content =
-            fs::read_to_string(&resolved).with_context(|| "bad file reference".to_string())?;
+        let content = read_to_string_limited(&resolved, max_file_bytes)
+            .with_context(|| "bad file reference".to_string())?;
         let content = content.trim();
 
         // Use the shared serde_json escaper instead of the old hand-written
@@ -1064,15 +1137,15 @@ fn resolve_file_references(text: &str, base_dir: &Path) -> Result<String> {
         let body = json_string_body(content);
         if inside_json_string_literal(text, start) {
             // The surrounding quotes are already present in the config text.
-            result.push_str(&body);
+            push_str_bounded(&mut result, &body, max_expanded_bytes)?;
         } else {
-            result.push('"');
-            result.push_str(&body);
-            result.push('"');
+            push_str_bounded(&mut result, "\"", max_expanded_bytes)?;
+            push_str_bounded(&mut result, &body, max_expanded_bytes)?;
+            push_str_bounded(&mut result, "\"", max_expanded_bytes)?;
         }
     }
 
-    result.push_str(&text[cursor..]);
+    push_str_bounded(&mut result, &text[cursor..], max_expanded_bytes)?;
     Ok(result)
 }
 
@@ -1681,7 +1754,7 @@ fn warn_frontmatter_parse_failure<T: serde::de::DeserializeOwned>(
 /// Parse a markdown file as a command definition.
 /// Extracts YAML frontmatter and body content.
 fn parse_markdown_command(path: &Path, base_dir: &Path) -> Option<(String, CommandConfig)> {
-    let content = fs::read_to_string(path).ok()?;
+    let content = read_to_string_limited(path, MAX_MARKDOWN_CONFIG_BYTES).ok()?;
     let (frontmatter, body) = split_frontmatter(&content);
 
     // Derive name from relative path
@@ -1707,7 +1780,7 @@ fn parse_markdown_command(path: &Path, base_dir: &Path) -> Option<(String, Comma
 
 /// Parse a markdown file as an agent definition.
 fn parse_markdown_agent(path: &Path, base_dir: &Path) -> Option<(String, AgentConfig)> {
-    let content = fs::read_to_string(path).ok()?;
+    let content = read_to_string_limited(path, MAX_MARKDOWN_CONFIG_BYTES).ok()?;
     let (frontmatter, body) = split_frontmatter(&content);
 
     let name = derive_name_from_path(path, base_dir, &["agent", "agents", "mode", "modes"]);
@@ -2881,9 +2954,10 @@ pub fn update_config(project_dir: &Path, patch: &Config) -> Result<()> {
     let config_path = project_config_write_path(project_dir);
 
     let existing = if config_path.exists() {
-        let content = fs::read_to_string(&config_path).map_err(|error| {
-            anyhow::anyhow!("failed to read current config ({:?})", error.kind())
-        })?;
+        let content =
+            read_to_string_limited(&config_path, MAX_CONFIG_FILE_BYTES).map_err(|error| {
+                anyhow::anyhow!("failed to read current config ({:?})", error.kind())
+            })?;
         parse_existing_config_for_update(&content)?
     } else {
         Config::default()
@@ -2937,9 +3011,10 @@ pub fn update_global_config(patch: &Config) -> Result<()> {
     }
 
     let existing = if config_path.exists() {
-        let content = fs::read_to_string(&config_path).map_err(|error| {
-            anyhow::anyhow!("failed to read current config ({:?})", error.kind())
-        })?;
+        let content =
+            read_to_string_limited(&config_path, MAX_CONFIG_FILE_BYTES).map_err(|error| {
+                anyhow::anyhow!("failed to read current config ({:?})", error.kind())
+            })?;
         parse_existing_config_for_update(&content)?
     } else {
         Config::default()
@@ -6418,5 +6493,85 @@ mod wellknown_permissions_tests {
             rules.get("write"),
             Some(PermissionRule::Action(PermissionAction::Deny))
         ));
+    }
+
+    #[test]
+    fn read_to_string_limited_enforces_exact_byte_boundary() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exact = dir.path().join("exact.txt");
+        let over = dir.path().join("over.txt");
+        fs::write(&exact, "abcd").unwrap();
+        fs::write(&over, "abcde").unwrap();
+
+        assert_eq!(read_to_string_limited(&exact, 4).unwrap(), "abcd");
+
+        let err = read_to_string_limited(&over, 4).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("over.txt") && !msg.contains("abcde"),
+            "error must not leak path or content: {msg}"
+        );
+    }
+
+    #[test]
+    fn load_from_str_rejects_oversized_payload() {
+        let mut loader = ConfigLoader::new().without_global_config();
+        let oversized = " ".repeat((MAX_CONFIG_FILE_BYTES as usize) + 1);
+        let err = loader.load_from_str(&oversized).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum allowed size"));
+    }
+
+    #[test]
+    fn resolve_file_references_enforces_per_file_and_cumulative_limits() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let secret = dir.path().join("chunk.txt");
+        fs::write(&secret, "0123456789").unwrap();
+
+        // Single file exceeding per-file limit is rejected without leaking path/body.
+        let err = resolve_file_references_with_limits(
+            r#"{"prompt": {file:chunk.txt}}"#,
+            dir.path(),
+            5,
+            1024,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("bad file reference"));
+        assert!(!msg.contains("chunk.txt") && !msg.contains("0123456789"));
+
+        // Repeated references within per-file limit still fail when cumulative expansion exceeds cap.
+        let err = resolve_file_references_with_limits(
+            r#"{"a": {file:chunk.txt}, "b": {file:chunk.txt}, "c": {file:chunk.txt}}"#,
+            dir.path(),
+            16,
+            40,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum allowed size"));
+
+        // Within both limits succeeds.
+        let expanded =
+            resolve_file_references_with_limits(r#"{"a": {file:chunk.txt}}"#, dir.path(), 16, 64)
+                .unwrap();
+        assert_eq!(expanded, r#"{"a": "0123456789"}"#);
+    }
+
+    #[test]
+    fn parse_markdown_command_and_agent_skip_oversized_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cmd_dir = dir.path().join("command");
+        let agent_dir = dir.path().join("agent");
+        fs::create_dir_all(&cmd_dir).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+
+        let big_cmd = cmd_dir.join("huge.md");
+        let big_agent = agent_dir.join("huge.md");
+        let payload = "x".repeat((MAX_MARKDOWN_CONFIG_BYTES as usize) + 1);
+        fs::write(&big_cmd, &payload).unwrap();
+        fs::write(&big_agent, &payload).unwrap();
+
+        assert!(parse_markdown_command(&big_cmd, dir.path()).is_none());
+        assert!(parse_markdown_agent(&big_agent, dir.path()).is_none());
     }
 }
