@@ -259,6 +259,23 @@ async fn load_wellknown_from_entries(entries: &HashMap<String, WellKnownAuth>) -
     merged
 }
 
+async fn read_response_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        anyhow::bail!("well-known response exceeds size limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("well-known response exceeds size limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn fetch_wellknown_config(client: &reqwest::Client, endpoint: &str) -> Result<Config> {
     let resp = client.get(endpoint).send().await?;
 
@@ -267,10 +284,8 @@ async fn fetch_wellknown_config(client: &reqwest::Client, endpoint: &str) -> Res
         anyhow::bail!("well-known config fetch returned an unsuccessful status");
     }
 
-    let body = resp.bytes().await?;
-    if body.len() as u64 > MAX_WELLKNOWN_JSON_BYTES {
-        anyhow::bail!("well-known response exceeds size limit");
-    }
+    let max_bytes = usize::try_from(MAX_WELLKNOWN_JSON_BYTES).unwrap_or(usize::MAX);
+    let body = read_response_limited(resp, max_bytes).await?;
     // serde の生エラーはレスポンス値を含むため、固定文言へ変換する（R4）。
     let wk: WellKnownResponse = serde_json::from_slice(&body)
         .map_err(|_| anyhow::anyhow!("well-known config has an invalid envelope"))?;
@@ -990,5 +1005,39 @@ mod tests {
         }
 
         clear_cache();
+    }
+
+    #[tokio::test]
+    async fn fetch_wellknown_config_aborts_oversized_response_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let total_len = MAX_WELLKNOWN_JSON_BYTES + 1024;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(headers.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let endpoint = format!("http://{addr}/.well-known/opencode");
+        let err = fetch_wellknown_config(&client, &endpoint)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds size limit"), "{err}");
+
+        let _ = server.await;
     }
 }
