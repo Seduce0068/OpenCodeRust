@@ -77,11 +77,42 @@ pub struct OAuthEndpoints {
     pub resource: Option<String>,
 }
 
+/// Maximum size (in bytes) of an OAuth discovery or dynamic client registration
+/// JSON response body (1 MiB). Prevents unbounded memory allocation when a
+/// misbehaving or malicious server streams an arbitrarily large payload.
+const MAX_DISCOVERY_BODY_BYTES: usize = 1024 * 1024;
+
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn read_json_capped<T: for<'de> Deserialize<'de>>(
+    response: reqwest::Response,
+    limit: usize,
+    context: &str,
+) -> Result<T, DiscoveryError> {
+    use futures::StreamExt;
+
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| DiscoveryError::Http(sanitize_error_text(&e.to_string())))?;
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(DiscoveryError::Parse {
+                context: context.to_string(),
+                message: format!("response body exceeds {limit} byte limit"),
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice(&body).map_err(|e| DiscoveryError::Parse {
+        context: context.to_string(),
+        message: sanitize_error_text(&e.to_string()),
+    })
 }
 
 /// reqwest / url のエラー文字列から URL の userinfo と credential クエリ値を伏せる。
@@ -319,13 +350,7 @@ async fn get_json<T: for<'de> Deserialize<'de>>(
         });
     }
 
-    response
-        .json::<T>()
-        .await
-        .map_err(|e| DiscoveryError::Parse {
-            context: context.to_string(),
-            message: sanitize_error_text(&e.to_string()),
-        })
+    read_json_capped(response, MAX_DISCOVERY_BODY_BYTES, context).await
 }
 
 /// Fetches protected resource metadata, trying the RFC 9728 path form first and
@@ -407,13 +432,12 @@ pub async fn register_client(
         });
     }
 
-    response
-        .json::<RegisteredClient>()
-        .await
-        .map_err(|e| DiscoveryError::Parse {
-            context: "client registration response".to_string(),
-            message: sanitize_error_text(&e.to_string()),
-        })
+    read_json_capped(
+        response,
+        MAX_DISCOVERY_BODY_BYTES,
+        "client registration response",
+    )
+    .await
 }
 
 /// Discovers the endpoints for an MCP server, falling back to the legacy
@@ -1074,5 +1098,73 @@ mod tests {
             3,
             "resource path fallback plus authorization metadata fetch"
         );
+    }
+
+    #[tokio::test]
+    async fn get_json_accepts_body_at_exact_limit_and_rejects_oversized_body() {
+        ensure_no_proxy();
+        let prefix = r#"{"authorization_servers":["https://auth.example.invalid"],"padding":""#;
+        let suffix = r#""}"#;
+        let exact_pad = MAX_DISCOVERY_BODY_BYTES - prefix.len() - suffix.len();
+        let exact_body = format!("{prefix}{}{suffix}", "a".repeat(exact_pad));
+        assert_eq!(exact_body.len(), MAX_DISCOVERY_BODY_BYTES);
+
+        let oversized_body = format!("{prefix}{}{suffix}", "a".repeat(exact_pad + 1));
+        assert_eq!(oversized_body.len(), MAX_DISCOVERY_BODY_BYTES + 1);
+
+        let mock = MockServer::spawn(vec![
+            canned("200 OK", exact_body),
+            canned("200 OK", oversized_body),
+        ]);
+
+        let parsed: ProtectedResourceMetadata = get_json(
+            &format!("{}/exact", mock.base_url),
+            "protected resource metadata",
+        )
+        .await
+        .expect("payload at exact byte limit must succeed");
+        assert_eq!(
+            parsed.authorization_servers,
+            vec!["https://auth.example.invalid".to_string()]
+        );
+
+        let err = get_json::<ProtectedResourceMetadata>(
+            &format!("{}/oversized", mock.base_url),
+            "protected resource metadata",
+        )
+        .await
+        .expect_err("payload exceeding byte limit must be rejected");
+        match err {
+            DiscoveryError::Parse { context, message } => {
+                assert_eq!(context, "protected resource metadata");
+                assert!(message.contains("exceeds"), "unexpected message: {message}");
+            }
+            other => panic!("expected DiscoveryError::Parse, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn register_client_rejects_oversized_response_body() {
+        ensure_no_proxy();
+        let oversized = format!(
+            r#"{{"client_id":"cid","client_secret":"{}"}}"#,
+            "x".repeat(MAX_DISCOVERY_BODY_BYTES)
+        );
+        let mock = MockServer::spawn(vec![canned("200 OK", oversized)]);
+
+        let err = register_client(
+            &format!("{}/register", mock.base_url),
+            "http://127.0.0.1:8080/callback",
+            &[],
+        )
+        .await
+        .expect_err("oversized registration response must be rejected");
+        match err {
+            DiscoveryError::Parse { context, message } => {
+                assert_eq!(context, "client registration response");
+                assert!(message.contains("exceeds"), "unexpected message: {message}");
+            }
+            other => panic!("expected DiscoveryError::Parse, got {other:?}"),
+        }
     }
 }
