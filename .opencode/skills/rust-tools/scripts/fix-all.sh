@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Auto-fix format and clippy suggestions
-# Run: ./scripts/fix-all.sh
+# Run: ./.opencode/skills/rust-tools/scripts/fix-all.sh
 
 set -euo pipefail
 

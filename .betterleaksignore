@@ -1,4 +1,9 @@
-# Dummy JWT / documentation examples confirmed during review (2026-12-16).
+# Dummy JWT / documentation examples confirmed during review (2026-12-16, 2026-12-19).
+# Git-history fingerprints (betterleaks git)
 bc186e39ba6085e6b245a6c63da0e2b3e3c588b9:crates/opencode-mcp/src/discovery.rs:generic-credential-uri:89
 bc186e39ba6085e6b245a6c63da0e2b3e3c588b9:crates/opencode-tui/src/api.rs:jwt:1463
 bc186e39ba6085e6b245a6c63da0e2b3e3c588b9:todo.md:generic-credential-uri:1109
+# Working-tree fingerprints (betterleaks dir)
+crates/opencode-mcp/src/discovery.rs:generic-credential-uri:120
+crates/opencode-tui/src/api.rs:jwt:1463
+todo.md:generic-credential-uri:1566
