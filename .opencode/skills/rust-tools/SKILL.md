@@ -84,21 +84,21 @@ Run on every PR:
 
 ## Scripts
 
-- `scripts/check-all.sh` — Full verification pipeline
-- `scripts/fix-all.sh` — Auto-fix format + clippy suggestions
+- `.opencode/skills/rust-tools/scripts/check-all.sh` — Full verification pipeline
+- `.opencode/skills/rust-tools/scripts/fix-all.sh` — Auto-fix format + clippy suggestions
 
 ## Usage
 
 **Format all code:**
 
 ```bash
-./scripts/fix-all.sh
+./.opencode/skills/rust-tools/scripts/fix-all.sh
 ```
 
 **Verify everything passes:**
 
 ```bash
-./scripts/check-all.sh
+./.opencode/skills/rust-tools/scripts/check-all.sh
 ```
 
 ## Reference

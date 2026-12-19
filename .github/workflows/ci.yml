@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   gates:
-    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@c81d5faf4054afa78817fcbdd85e2e71b3c25ea3 # v1
+    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@901d54792c2d542e1dcc4f91bd2afbe4293892a8 # main (2026-12-19)
     with:
       # Cargo.lock をコミット済みなので --locked を明示的に必須化する
       #（共通ワークフローの locked 既定値も true のため挙動は不変）
