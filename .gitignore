@@ -17,3 +17,5 @@ Thumbs.db
 *.patch
 .cache/
 .env
+.env.*
+!.env.example

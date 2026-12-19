@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Start only the RustingOpenCode API server.
-# Run in a separate terminal to see API logs. Then run start-web-app.sh in another terminal.
+# Start the OpenCodeRust API server on localhost.
+# Run in a separate terminal to observe API logs.
 
 set -euo pipefail
 cd "$(dirname "$0")"

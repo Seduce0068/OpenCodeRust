@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Full verification pipeline for Rust workspace
-# Run: ./scripts/check-all.sh
+# Run: ./.opencode/skills/rust-tools/scripts/check-all.sh
 
 set -euo pipefail
 
