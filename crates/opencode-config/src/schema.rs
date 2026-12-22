@@ -4596,7 +4596,8 @@ mod tests {
             "zero max_height must be rejected"
         );
         assert!(
-            serde_json::from_str::<Config>(r#"{"media": {"image": {"max_base64_bytes": 0}}}"#).is_err(),
+            serde_json::from_str::<Config>(r#"{"media": {"image": {"max_base64_bytes": 0}}}"#)
+                .is_err(),
             "zero max_base64_bytes must be rejected"
         );
     }
