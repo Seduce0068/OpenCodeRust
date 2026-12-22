@@ -1717,10 +1717,10 @@ impl App {
                         let _ = self.sync_session_from_server(&session_id);
                     }
                 }
-                KeyCode::Char('r') if self.matches_keybind("session_rename", key) => {
+                _ if self.matches_keybind("session_rename", key) => {
                     let _ = self.session_list_dialog.start_rename_selected();
                 }
-                KeyCode::Char('d') if self.matches_keybind("session_delete", key) => {
+                _ if self.matches_keybind("session_delete", key) => {
                     if let Some(state) = self.session_list_dialog.trigger_delete_selected() {
                         match state {
                             SessionDeleteState::Armed(_) => {}
