@@ -121,7 +121,20 @@ pub const DEFAULT_EXECUTION_MS: u64 = 43_200_000;
 
 /// Protocol revision sent by default and used when a caller selects the
 /// unimplemented `auto` negotiation mode.
+const AUTO_PROTOCOL_MODE: &str = "auto";
 const LEGACY_PROTOCOL_REVISION: &str = "2025-11-25";
+const V2026_PROTOCOL_REVISION: &str = "2026-07-28";
+
+/// Returns true when a JSON-RPC `initialize` error message indicates the server
+/// rejected the requested protocol revision rather than failing for an unrelated
+/// reason (such as auth or internal failure).
+fn is_protocol_version_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    (lower.contains("protocol") && lower.contains("version"))
+        || lower.contains("unsupported protocol")
+        || lower.contains("unsupported version")
+        || lower.contains("invalid protocol")
+}
 
 /// Absolute upper bound for one progress-aware request, as a multiple of the
 /// configured timeout. Progress notifications may push the effective deadline
@@ -245,18 +258,15 @@ impl McpClient {
         self
     }
 
-    /// Sets the MCP protocol revision to negotiate during `initialize`.
+    /// Sets the MCP protocol mode/revision to negotiate during `initialize`.
     ///
-    /// `auto` and `legacy` are advertised aliases, but the negotiation/selection
-    /// logic was never implemented. Raw-string callers (e.g. the HTTP config
-    /// API) can still send either one, so normalize both to the legacy revision
-    /// with a value-free warning before any `initialize` request is built.
+    /// - `"auto"`: probes `2026-07-28` first and falls back to `2025-11-25` if
+    ///   the server rejects the newer revision.
+    /// - `"legacy"`: normalizes to `2025-11-25`.
+    /// - Any explicit revision string is sent unchanged.
     pub fn with_protocol_version(mut self, version: impl Into<String>) -> Self {
         let version = version.into();
-        self.protocol_version = if version == "auto" || version == "legacy" {
-            tracing::warn!(
-                "mcp.protocol auto/legacy mode is unimplemented; normalizing to the legacy protocol (value not logged)"
-            );
+        self.protocol_version = if version == "legacy" {
             LEGACY_PROTOCOL_REVISION.to_string()
         } else {
             version
@@ -825,9 +835,12 @@ impl McpClient {
         Ok(response)
     }
 
-    async fn initialize(&self) -> Result<(), McpClientError> {
+    async fn send_initialize(
+        &self,
+        protocol_version: &str,
+    ) -> Result<InitializeResult, McpClientError> {
         let params = InitializeParams {
-            protocol_version: self.protocol_version.clone(),
+            protocol_version: protocol_version.to_string(),
             ..InitializeParams::default()
         };
         let params = serde_json::to_value(params)
@@ -840,14 +853,32 @@ impl McpClient {
         .await
         .map_err(|_| McpClientError::Timeout)??;
 
-        let result: InitializeResult = response
+        response
             .result
             .ok_or_else(|| McpClientError::ProtocolError("No result in initialize response".into()))
             .and_then(|r| {
                 serde_json::from_value(r).map_err(|e| {
                     McpClientError::ProtocolError(format!("Failed to parse initialize result: {e}"))
                 })
-            })?;
+            })
+    }
+
+    async fn initialize(&self) -> Result<(), McpClientError> {
+        let result = if self.protocol_version == AUTO_PROTOCOL_MODE {
+            match self.send_initialize(V2026_PROTOCOL_REVISION).await {
+                Ok(res) => res,
+                Err(McpClientError::ServerError(ref msg)) if is_protocol_version_rejection(msg) => {
+                    tracing::info!(
+                        server = %self.server_name,
+                        "MCP server rejected 2026-07-28 protocol revision; falling back to 2025-11-25"
+                    );
+                    self.send_initialize(LEGACY_PROTOCOL_REVISION).await?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.send_initialize(&self.protocol_version).await?
+        };
 
         {
             let mut caps = self.capabilities.write().await;
@@ -1433,13 +1464,24 @@ mod tests {
     use std::collections::VecDeque;
     use tokio::time::{sleep, Duration};
 
-    /// The unimplemented `auto` mode must never reach `initialize` as a raw
-    /// protocolVersion, whether it came from config or the HTTP config API.
+    /// `auto` is preserved so `initialize` can probe 2026-07-28 and fall back
+    /// to 2025-11-25 when rejected.
     #[test]
-    fn with_protocol_version_normalizes_auto_to_legacy() {
+    fn with_protocol_version_preserves_auto_mode() {
         let client = McpClient::new("test-server".to_string(), Arc::new(McpToolRegistry::new()))
             .with_protocol_version("auto");
-        assert_eq!(client.protocol_version, LEGACY_PROTOCOL_REVISION);
+        assert_eq!(client.protocol_version, AUTO_PROTOCOL_MODE);
+    }
+
+    #[test]
+    fn protocol_version_rejection_matches_expected_messages() {
+        assert!(is_protocol_version_rejection(
+            "Unsupported protocol version: 2026-07-28"
+        ));
+        assert!(is_protocol_version_rejection("Invalid protocolVersion"));
+        assert!(is_protocol_version_rejection("unsupported version"));
+        assert!(!is_protocol_version_rejection("Unauthorized"));
+        assert!(!is_protocol_version_rejection("Internal server error"));
     }
 
     /// The HTTP config API accepts the documented `legacy` alias as a raw

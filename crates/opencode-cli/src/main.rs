@@ -9760,7 +9760,6 @@ mod tests {
         let expected = [
             "unknown configuration key ignored; startup continues",
             "undefined environment variable in config expanded to an empty string; startup continues",
-            "mcp.protocol auto mode is unimplemented; normalizing to the legacy protocol (value not logged)",
             "experimental.mcp_timeout is deprecated; use mcp.timeout instead (value not logged)",
             "provider config spelling conflict; higher-precedence layer wins",
         ];
