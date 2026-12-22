@@ -131,22 +131,27 @@ impl Keybind {
         for raw in normalized {
             let token = raw.trim();
             if token.is_empty() {
-                return Err(format!("invalid empty token in '{first}'"));
+                return Err("invalid empty token in keybind specification".to_string());
             }
             match token.to_ascii_lowercase().as_str() {
                 "ctrl" | "control" => modifiers |= KeyModifiers::CONTROL,
                 "alt" | "meta" | "opt" | "option" => modifiers |= KeyModifiers::ALT,
                 "shift" => modifiers |= KeyModifiers::SHIFT,
-                other => {
+                _ => {
                     if key_token.is_some() {
-                        return Err(format!("multiple key tokens in '{first}'"));
+                        return Err("multiple key tokens in keybind specification".to_string());
                     }
-                    key_token = Some(other.to_string());
+                    // Preserve original case for single ASCII letters so uppercase implies SHIFT.
+                    if token.len() == 1 && token.as_bytes()[0].is_ascii_uppercase() {
+                        modifiers |= KeyModifiers::SHIFT;
+                    }
+                    key_token = Some(token.to_ascii_lowercase());
                 }
             }
         }
 
-        let key = key_token.ok_or_else(|| format!("missing key token in '{first}'"))?;
+        let key =
+            key_token.ok_or_else(|| "missing key token in keybind specification".to_string())?;
         let code = match key.as_str() {
             "enter" | "return" => KeyCode::Enter,
             "esc" | "escape" => KeyCode::Esc,
@@ -177,18 +182,27 @@ impl Keybind {
                         if (1..=24).contains(&n) {
                             KeyCode::F(n)
                         } else {
-                            return Err(format!("function key out of range in '{first}'"));
+                            return Err("function key out of range".to_string());
                         }
                     } else if other.chars().count() == 1 {
-                        KeyCode::Char('f')
+                        let c = if modifiers.contains(KeyModifiers::SHIFT) {
+                            'F'
+                        } else {
+                            'f'
+                        };
+                        KeyCode::Char(c)
                     } else {
-                        return Err(format!("unknown key '{other}' in '{first}'"));
+                        return Err("unknown key token".to_string());
                     }
                 } else if other.chars().count() == 1 {
-                    let c = other.chars().next().expect("checked single char");
+                    let mut c = other.chars().next().expect("checked single char");
+                    // crossterm reports Shift+letter as uppercase Char('A') + SHIFT.
+                    if modifiers.contains(KeyModifiers::SHIFT) && c.is_ascii_alphabetic() {
+                        c = c.to_ascii_uppercase();
+                    }
                     KeyCode::Char(c)
                 } else {
-                    return Err(format!("unknown key '{other}' in '{first}'"));
+                    return Err("unknown key token".to_string());
                 }
             }
         };
@@ -314,57 +328,117 @@ impl KeybindRegistry {
         self.bindings.insert(name.to_string(), keybind);
     }
 
-    /// `Config.keybinds` の設定値を既存デフォルトの上へ適用する。
+    /// `Config.keybinds` の設定値をデフォルトの上へ冪等に適用する。
     ///
+    /// - 呼び出しのたびにデフォルトへリセットしてから上書きする。
     /// - 未指定 (`None`) および空白のみの文字列はデフォルトを維持する。
     /// - `"none"` は該当バインドを削除して無効化する。
-    /// - 解析できない指定 (未対応の `<leader>` 等) は warn を出してスキップする。
+    /// - 解析できない指定 (未対応の `<leader>` 等) や複数候補指定は生値を出さずに warn する。
+    /// - 現時点で TUI の `matches_keybind` で実際に消費されている 17 項目のみを反映する。
+    ///   ハードコードまたは未消費の項目 (`app_exit`, `editor_open`, `session_parent`,
+    ///   `session_child_cycle`, `session_child_cycle_reverse`, `command_list`, `input_submit`,
+    ///   `messages_first`, `messages_last`) は実配線が揃うまで対象外とする。
     pub fn apply_config(&mut self, config: &opencode_config::KeybindsConfig) {
-        let mappings: [(&str, Option<&str>); 26] = [
-            ("app_exit", config.app_exit.as_deref()),
-            ("editor_open", config.editor_open.as_deref()),
-            ("sidebar_toggle", config.sidebar_toggle.as_deref()),
-            ("session_rename", config.session_rename.as_deref()),
-            ("session_delete", config.session_delete.as_deref()),
+        fn first_non_empty<'a>(candidates: &[Option<&'a str>]) -> Option<&'a str> {
+            candidates
+                .iter()
+                .filter_map(|c| c.map(str::trim).filter(|s| !s.is_empty()))
+                .next()
+        }
+
+        self.bindings.clear();
+        self.register_defaults();
+
+        let mappings: [(&str, Option<&str>); 17] = [
+            (
+                "sidebar_toggle",
+                first_non_empty(&[config.sidebar_toggle.as_deref()]),
+            ),
+            (
+                "session_rename",
+                first_non_empty(&[config.session_rename.as_deref()]),
+            ),
+            (
+                "session_delete",
+                first_non_empty(&[config.session_delete.as_deref()]),
+            ),
             (
                 "session_interrupt",
-                config
-                    .session_interrupt
-                    .as_deref()
-                    .or(config.interrupt.as_deref()),
+                first_non_empty(&[
+                    config.session_interrupt.as_deref(),
+                    config.interrupt.as_deref(),
+                    config.cancel.as_deref(),
+                ]),
             ),
-            ("session_parent", config.session_parent.as_deref()),
-            ("session_child_cycle", config.session_child_cycle.as_deref()),
             (
-                "session_child_cycle_reverse",
-                config.session_child_cycle_reverse.as_deref(),
+                "agent_cycle",
+                first_non_empty(&[config.agent_cycle.as_deref()]),
             ),
-            ("command_list", config.command_list.as_deref()),
-            ("agent_cycle", config.agent_cycle.as_deref()),
-            ("agent_cycle_reverse", config.agent_cycle_reverse.as_deref()),
-            ("model_cycle", config.model_cycle_recent.as_deref()),
-            ("variant_cycle", config.variant_cycle.as_deref()),
-            ("input_clear", config.input_clear.as_deref()),
-            ("input_paste", config.input_paste.as_deref()),
             (
-                "input_submit",
-                config.input_submit.as_deref().or(config.submit.as_deref()),
+                "agent_cycle_reverse",
+                first_non_empty(&[config.agent_cycle_reverse.as_deref()]),
             ),
-            ("input_newline", config.input_newline.as_deref()),
-            ("history_previous", config.history_previous.as_deref()),
-            ("history_next", config.history_next.as_deref()),
-            ("display_thinking", config.display_thinking.as_deref()),
-            ("tool_details", config.tool_details.as_deref()),
-            ("page_up", config.messages_page_up.as_deref()),
-            ("page_down", config.messages_page_down.as_deref()),
-            ("messages_first", config.messages_first.as_deref()),
-            ("messages_last", config.messages_last.as_deref()),
+            (
+                "model_cycle",
+                first_non_empty(&[config.model_cycle_recent.as_deref()]),
+            ),
+            (
+                "variant_cycle",
+                first_non_empty(&[config.variant_cycle.as_deref()]),
+            ),
+            (
+                "input_clear",
+                first_non_empty(&[config.input_clear.as_deref()]),
+            ),
+            (
+                "input_paste",
+                first_non_empty(&[config.input_paste.as_deref()]),
+            ),
+            (
+                "input_newline",
+                first_non_empty(&[config.input_newline.as_deref()]),
+            ),
+            (
+                "history_previous",
+                first_non_empty(&[config.history_previous.as_deref()]),
+            ),
+            (
+                "history_next",
+                first_non_empty(&[config.history_next.as_deref()]),
+            ),
+            (
+                "display_thinking",
+                first_non_empty(&[config.display_thinking.as_deref()]),
+            ),
+            (
+                "tool_details",
+                first_non_empty(&[config.tool_details.as_deref()]),
+            ),
+            (
+                "page_up",
+                first_non_empty(&[config.messages_page_up.as_deref()]),
+            ),
+            (
+                "page_down",
+                first_non_empty(&[config.messages_page_down.as_deref()]),
+            ),
         ];
 
         for (name, spec) in mappings {
-            let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(spec) = spec else {
                 continue;
             };
+            let alt_count = spec
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .count();
+            if alt_count > 1 {
+                tracing::warn!(
+                    keybind = name,
+                    "Multiple keybind alternatives configured; only the first entry is active"
+                );
+            }
             match Keybind::parse_spec(spec) {
                 Ok(Some(kb)) => self.register(name, kb),
                 Ok(None) => {
@@ -397,12 +471,14 @@ impl KeybindRegistry {
         // Terminal implementations can report Shift+Tab as either:
         // - KeyCode::BackTab with no modifiers
         // - KeyCode::Tab with SHIFT modifier
-        if kb.code == KeyCode::BackTab {
+        if kb.code == KeyCode::BackTab
+            && (kb.modifiers.is_empty() || kb.modifiers == KeyModifiers::SHIFT)
+        {
             match (code, modifiers) {
                 (KeyCode::BackTab, mods) if mods.is_empty() || mods == KeyModifiers::SHIFT => {
                     return true;
                 }
-                (KeyCode::Tab, mods) if mods.contains(KeyModifiers::SHIFT) => {
+                (KeyCode::Tab, mods) if mods == KeyModifiers::SHIFT => {
                     return true;
                 }
                 _ => {}
@@ -707,7 +783,19 @@ mod tests {
         );
         assert_eq!(
             Keybind::parse_spec("ctrl+shift+c"),
-            Ok(Some(Keybind::ctrl_shift(KeyCode::Char('c'))))
+            Ok(Some(Keybind::ctrl_shift(KeyCode::Char('C'))))
+        );
+        assert_eq!(
+            Keybind::parse_spec("shift+a"),
+            Ok(Some(Keybind::shift(KeyCode::Char('A'))))
+        );
+        assert_eq!(
+            Keybind::parse_spec("A"),
+            Ok(Some(Keybind::shift(KeyCode::Char('A'))))
+        );
+        assert_eq!(
+            Keybind::parse_spec("ctrl+shift+tab"),
+            Ok(Some(Keybind::ctrl(KeyCode::BackTab)))
         );
         assert_eq!(
             Keybind::parse_spec("shift+tab"),
@@ -755,5 +843,70 @@ mod tests {
         ));
         // 未指定はデフォルト維持
         assert!(registry.match_key("app_exit", KeyCode::Char('c'), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn keybind_parse_spec_errors_do_not_leak_raw_values() {
+        let secret = "SUPER_SECRET_TOKEN_VALUE";
+        for bad in [
+            secret.to_string(),
+            format!("ctrl+{secret}"),
+            format!("{secret}+a"),
+            format!("{secret}+"),
+        ] {
+            let err = Keybind::parse_spec(&bad).expect_err("expected parse error");
+            assert!(
+                !err.contains(secret),
+                "parse_spec error leaked raw input: {}",
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn registry_apply_config_is_idempotent_and_handles_legacy_fallbacks() {
+        let mut registry = KeybindRegistry::new();
+        let first = opencode_config::KeybindsConfig {
+            display_thinking: Some("none".to_string()),
+            session_interrupt: Some("   ".to_string()),
+            cancel: Some("ctrl+g".to_string()),
+            sidebar_toggle: Some("shift+b".to_string()),
+            ..Default::default()
+        };
+        registry.apply_config(&first);
+        assert!(registry.get("display_thinking").is_none());
+        assert!(registry.match_key(
+            "session_interrupt",
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL
+        ));
+        assert!(registry.match_key("sidebar_toggle", KeyCode::Char('B'), KeyModifiers::SHIFT));
+
+        // 空設定の再適用でデフォルトに戻る（冪等）
+        registry.apply_config(&opencode_config::KeybindsConfig::default());
+        assert!(registry.match_key(
+            "display_thinking",
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL
+        ));
+        assert!(registry.match_key("session_interrupt", KeyCode::Esc, KeyModifiers::empty()));
+        assert!(registry.match_key("sidebar_toggle", KeyCode::Char('s'), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn registry_ctrl_shift_tab_does_not_match_plain_shift_tab() {
+        let mut registry = KeybindRegistry::new();
+        registry.register("agent_cycle_reverse", Keybind::ctrl(KeyCode::BackTab));
+        assert!(registry.match_key(
+            "agent_cycle_reverse",
+            KeyCode::BackTab,
+            KeyModifiers::CONTROL
+        ));
+        assert!(!registry.match_key(
+            "agent_cycle_reverse",
+            KeyCode::BackTab,
+            KeyModifiers::empty()
+        ));
+        assert!(!registry.match_key("agent_cycle_reverse", KeyCode::Tab, KeyModifiers::SHIFT));
     }
 }
