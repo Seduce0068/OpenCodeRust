@@ -273,6 +273,9 @@ pub struct Config {
     /// Named local directories or Git repositories available as external context (upstream `Config.Info.references`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub references: Option<HashMap<String, ReferenceEntry>>,
+    /// Named ways to obtain a token from an identity provider (upstream `Config.Info.identities`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identities: Option<HashMap<String, IdentityConfig>>,
 
     // `instructions: []` も `plugin: []` と同じく明示的なクリア命令なので、
     // 空配列であっても書き戻す（presence bit で判定する）。
@@ -354,6 +357,7 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "warming",
         "media",
         "references",
+        "identities",
         "instructions",
         "layout",
         "permission",
@@ -722,6 +726,25 @@ static NESTED_SCHEMAS: &[(&str, NestedKeySchema)] = &[
             unknown_child: None,
         },
     ),
+    (
+        "identity",
+        NestedKeySchema {
+            known: &[
+                "type",
+                "name",
+                "issuer",
+                "client_id",
+                "client_secret",
+                "scope",
+                "token",
+                "callback_port",
+                "redirect_uri",
+                "command",
+            ],
+            children: &[],
+            unknown_child: None,
+        },
+    ),
 ];
 
 /// 固定スキーマ名から既知キー集合を引く。
@@ -757,6 +780,7 @@ pub(crate) fn nested_root_child(key: &str) -> Option<NestedValueSchema> {
         "warming" => NestedValueSchema::Struct("warming"),
         "media" => NestedValueSchema::Struct("media"),
         "references" => NestedValueSchema::UserMapStruct("reference"),
+        "identities" => NestedValueSchema::UserMapStruct("identity"),
         _ => return None,
     })
 }
@@ -2080,6 +2104,47 @@ pub struct ReferenceLocalConfig {
     pub hidden: Option<bool>,
 }
 
+/// Token sent for an OIDC identity provider (upstream `Config.Identity.Token`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentityToken {
+    Access,
+    Id,
+}
+
+/// Named identity provider configuration (upstream `Config.Identity.Info`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum IdentityConfig {
+    Oidc(IdentityOidcConfig),
+    Command(IdentityCommandConfig),
+}
+
+/// OpenID Connect identity configuration (upstream `Config.Identity.Oidc`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IdentityOidcConfig {
+    pub name: String,
+    pub issuer: String,
+    pub client_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<IdentityToken>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<std::num::NonZeroU16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+}
+
+/// Command-based token identity configuration (upstream `Config.Identity.Command`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IdentityCommandConfig {
+    pub name: String,
+    pub command: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ExperimentalConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2854,6 +2919,7 @@ impl Config {
         merge_option_deep(&mut self.warming, other.warming);
         merge_option_deep(&mut self.media, other.media);
         merge_option_map_overwrite_values(&mut self.references, other.references);
+        merge_option_map_overwrite_values(&mut self.identities, other.identities);
         merge_option_replace(&mut self.layout, other.layout);
         merge_option_deep(&mut self.permission, other.permission);
         merge_option_map_overwrite_values(&mut self.tools, other.tools);
@@ -4688,6 +4754,53 @@ mod tests {
                 description: None,
                 hidden: Some(true),
             }))
+        );
+    }
+
+    #[test]
+    fn parses_merges_and_registers_identities() {
+        assert!(known_config_keys().contains(&"identities"));
+        assert!(matches!(
+            nested_root_child("identities"),
+            Some(NestedValueSchema::UserMapStruct("identity"))
+        ));
+        let schema = nested_schema("identity").expect("identity nested schema");
+        assert!(schema.known.contains(&"issuer"));
+        assert!(schema.known.contains(&"callback_port"));
+        assert!(schema.known.contains(&"command"));
+        assert!(schema.unknown_child.is_none());
+
+        let mut base: Config = serde_json::from_str(
+            r#"{"identities": {"sso": {"type": "oidc", "name": "Acme SSO", "issuer": "https://idp.example.com", "client_id": "cli", "token": "id", "callback_port": 8400}, "cli": {"type": "command", "name": "Local Token", "command": ["tok", "print"]}}}"#,
+        )
+        .unwrap();
+        let overlay: Config = serde_json::from_str(
+            r#"{"identities": {"sso": {"type": "command", "name": "Acme CLI", "command": ["acme-auth"]}}}"#,
+        )
+        .unwrap();
+        base.merge(overlay);
+        let ids = base.identities.expect("identities merged");
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            ids.get("sso"),
+            Some(&IdentityConfig::Command(IdentityCommandConfig {
+                name: "Acme CLI".to_string(),
+                command: vec!["acme-auth".to_string()],
+            }))
+        );
+        assert!(
+            serde_json::from_str::<Config>(
+                r#"{"identities": {"bad": {"type": "oidc", "name": "Bad", "issuer": "https://idp.example.com", "client_id": "cli", "callback_port": 0}}}"#
+            )
+            .is_err(),
+            "zero callback_port must be rejected"
+        );
+        assert!(
+            serde_json::from_str::<Config>(
+                r#"{"identities": {"bad": {"type": "oidc", "name": "Bad", "issuer": "https://idp.example.com", "client_id": "cli", "callback_port": 65536}}}"#
+            )
+            .is_err(),
+            "callback_port > 65535 must be rejected"
         );
     }
 
