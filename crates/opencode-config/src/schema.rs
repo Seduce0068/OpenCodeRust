@@ -267,6 +267,9 @@ pub struct Config {
     /// Session keep-alive warming configuration (upstream `Config.Info.warming`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warming: Option<WarmingConfig>,
+    /// Media handling configuration (upstream `Config.Info.media`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaConfig>,
 
     // `instructions: []` も `plugin: []` と同じく明示的なクリア命令なので、
     // 空配列であっても書き戻す（presence bit で判定する）。
@@ -346,6 +349,7 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "lsp",
         "tool_output",
         "warming",
+        "media",
         "instructions",
         "layout",
         "permission",
@@ -690,6 +694,22 @@ static NESTED_SCHEMAS: &[(&str, NestedKeySchema)] = &[
             unknown_child: None,
         },
     ),
+    (
+        "media",
+        NestedKeySchema {
+            known: &["image"],
+            children: &[("image", NestedValueSchema::Struct("media_image"))],
+            unknown_child: None,
+        },
+    ),
+    (
+        "media_image",
+        NestedKeySchema {
+            known: &["auto_resize", "max_width", "max_height", "max_base64_bytes"],
+            children: &[],
+            unknown_child: None,
+        },
+    ),
 ];
 
 /// 固定スキーマ名から既知キー集合を引く。
@@ -723,6 +743,7 @@ pub(crate) fn nested_root_child(key: &str) -> Option<NestedValueSchema> {
         "watcher" => NestedValueSchema::Struct("watcher"),
         "tool_output" => NestedValueSchema::Struct("tool_output"),
         "warming" => NestedValueSchema::Struct("warming"),
+        "media" => NestedValueSchema::Struct("media"),
         _ => return None,
     })
 }
@@ -1995,6 +2016,26 @@ pub struct WarmingOptions {
     pub duration: Option<String>,
 }
 
+/// Media handling settings (upstream `Config.Media`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct MediaConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<MediaImageConfig>,
+}
+
+/// Image media processing limits (upstream `Config.Media.Image`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct MediaImageConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_resize: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<std::num::NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<std::num::NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_base64_bytes: Option<std::num::NonZeroU64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ExperimentalConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2705,6 +2746,21 @@ impl DeepMerge for WarmingConfig {
     }
 }
 
+impl DeepMerge for MediaImageConfig {
+    fn deep_merge(&mut self, other: Self) {
+        merge_option_replace(&mut self.auto_resize, other.auto_resize);
+        merge_option_replace(&mut self.max_width, other.max_width);
+        merge_option_replace(&mut self.max_height, other.max_height);
+        merge_option_replace(&mut self.max_base64_bytes, other.max_base64_bytes);
+    }
+}
+
+impl DeepMerge for MediaConfig {
+    fn deep_merge(&mut self, other: Self) {
+        merge_option_deep(&mut self.image, other.image);
+    }
+}
+
 impl DeepMerge for ExperimentalConfig {
     fn deep_merge(&mut self, other: Self) {
         merge_option_replace(&mut self.disable_paste_summary, other.disable_paste_summary);
@@ -2752,6 +2808,7 @@ impl Config {
         merge_option_deep(&mut self.lsp, other.lsp);
         merge_option_deep(&mut self.tool_output, other.tool_output);
         merge_option_deep(&mut self.warming, other.warming);
+        merge_option_deep(&mut self.media, other.media);
         merge_option_replace(&mut self.layout, other.layout);
         merge_option_deep(&mut self.permission, other.permission);
         merge_option_map_overwrite_values(&mut self.tools, other.tools);
@@ -4487,6 +4544,62 @@ mod tests {
         assert_eq!(base.warming, Some(WarmingConfig::Enabled(false)));
         let serialized = serde_json::to_value(&base).unwrap();
         assert_eq!(serialized.get("warming"), Some(&serde_json::json!(false)));
+    }
+
+    #[test]
+    fn parses_merges_and_registers_media() {
+        assert!(known_config_keys().contains(&"media"));
+        assert!(matches!(
+            nested_root_child("media"),
+            Some(NestedValueSchema::Struct("media"))
+        ));
+        let media_schema = nested_schema("media").expect("media nested schema");
+        assert_eq!(media_schema.known, &["image"]);
+        assert_eq!(media_schema.children.len(), 1);
+        assert_eq!(media_schema.children[0].0, "image");
+        assert!(media_schema.unknown_child.is_none());
+
+        let image_schema = nested_schema("media_image").expect("media_image nested schema");
+        assert_eq!(
+            image_schema.known,
+            &["auto_resize", "max_width", "max_height", "max_base64_bytes"]
+        );
+        assert!(image_schema.unknown_child.is_none());
+
+        let mut base: Config = serde_json::from_str(
+            r#"{"media": {"image": {"auto_resize": true, "max_width": 1920, "max_height": 1080}}}"#,
+        )
+        .unwrap();
+        let overlay: Config = serde_json::from_str(
+            r#"{"media": {"image": {"max_width": 1280, "max_base64_bytes": 524288}}}"#,
+        )
+        .unwrap();
+        base.merge(overlay);
+        assert_eq!(
+            base.media,
+            Some(MediaConfig {
+                image: Some(MediaImageConfig {
+                    auto_resize: Some(true),
+                    max_width: std::num::NonZeroU64::new(1280),
+                    max_height: std::num::NonZeroU64::new(1080),
+                    max_base64_bytes: std::num::NonZeroU64::new(524288),
+                }),
+            })
+        );
+
+        assert!(
+            serde_json::from_str::<Config>(r#"{"media": {"image": {"max_width": 0}}}"#).is_err(),
+            "zero max_width must be rejected"
+        );
+        assert!(
+            serde_json::from_str::<Config>(r#"{"media": {"image": {"max_height": 0}}}"#).is_err(),
+            "zero max_height must be rejected"
+        );
+        assert!(
+            serde_json::from_str::<Config>(r#"{"media": {"image": {"max_base64_bytes": 0}}}"#)
+                .is_err(),
+            "zero max_base64_bytes must be rejected"
+        );
     }
 
     /// Regression: a global legacy `provider.x` must not shadow a project
