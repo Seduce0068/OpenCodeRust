@@ -225,6 +225,11 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
 
+    /// Whether timers, cron schedules, and MCP push automations are enabled
+    /// (upstream `Config.Info.automations`; defaults to true upstream).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automations: Option<bool>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionsConfig>,
 
@@ -322,6 +327,7 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "default_agent",
         "username",
         "timezone",
+        "automations",
         "permissions",
         "agents",
         "mode",
@@ -2644,6 +2650,7 @@ impl Config {
         merge_option_replace(&mut self.default_agent, other.default_agent);
         merge_option_replace(&mut self.username, other.username);
         merge_option_replace(&mut self.timezone, other.timezone);
+        merge_option_replace(&mut self.automations, other.automations);
         merge_option_replace(&mut self.permissions, other.permissions);
         merge_option_map_deep_values(&mut self.agents, other.agents);
         merge_option_deep(&mut self.mode, other.mode);
@@ -4301,6 +4308,23 @@ mod tests {
         assert_eq!(reviewer.description.as_deref(), Some("middle description"));
         let research = agents.get("research").expect("research");
         assert!(matches!(research.mode, Some(AgentMode::Subagent)));
+    }
+
+    #[test]
+    fn parses_and_merges_automations_flag() {
+        let mut base: Config = serde_json::from_str(r#"{"automations": true}"#).unwrap();
+        assert_eq!(base.automations, Some(true));
+        assert!(known_config_keys().contains(&"automations"));
+
+        let overlay: Config = serde_json::from_str(r#"{"automations": false}"#).unwrap();
+        base.merge(overlay);
+        assert_eq!(base.automations, Some(false));
+
+        let serialized = serde_json::to_value(&base).unwrap();
+        assert_eq!(
+            serialized.get("automations"),
+            Some(&serde_json::json!(false))
+        );
     }
 
     /// Regression: a global legacy `provider.x` must not shadow a project
