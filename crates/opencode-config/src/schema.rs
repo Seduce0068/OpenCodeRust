@@ -1168,14 +1168,13 @@ pub enum McpServerConfig {
 
 /// MCP protocol version negotiation mode.
 ///
-/// The former `auto` choice is intentionally not a variant: its
-/// capability-negotiation probe/fallback was never implemented, so selecting
-/// it could never activate the newer revision. For backward compatibility the
-/// legacy `"auto"` spelling is still accepted while deserializing and is
-/// normalized to [`McpProtocol::Legacy`] with a value-free warning.
+/// MCP protocol negotiation mode for `initialize`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum McpProtocol {
+    /// Try protocol revision 2026-07-28 first and fall back to 2025-11-25 if
+    /// the server rejects that revision during `initialize`.
+    Auto,
     /// Speak up to protocol revision 2025-11-25 (default).
     #[default]
     Legacy,
@@ -1191,27 +1190,21 @@ impl<'de> Deserialize<'de> for McpProtocol {
     {
         let raw = String::deserialize(deserializer)?;
         match raw.as_str() {
+            "auto" => Ok(Self::Auto),
             "legacy" => Ok(Self::Legacy),
             "2026-07-28" => Ok(Self::V20260728),
-            "auto" => {
-                // Accepted only so existing configs keep loading. The warning
-                // is static: never echo the configured value into logs.
-                tracing::warn!(
-                    "mcp.protocol auto mode is unimplemented; normalizing to the legacy protocol (value not logged)"
-                );
-                Ok(Self::Legacy)
-            }
             _ => Err(serde::de::Error::custom(
-                "unsupported mcp.protocol value (value not logged); expected legacy or 2026-07-28",
+                "unsupported mcp.protocol value (value not logged); expected auto, legacy, or 2026-07-28",
             )),
         }
     }
 }
 
 impl McpProtocol {
-    /// The protocol revision string to send in `initialize`.
+    /// The protocol mode/revision string handed to the MCP client for `initialize`.
     pub fn revision(&self) -> &'static str {
         match self {
+            McpProtocol::Auto => "auto",
             McpProtocol::Legacy => "2025-11-25",
             McpProtocol::V20260728 => "2026-07-28",
         }
@@ -2742,22 +2735,20 @@ mod tests {
         fn exit(&self, _: &Id) {}
     }
 
-    /// `auto` is no longer a schema choice: it is accepted only for backward
-    /// compatibility and normalized to `Legacy` while loading a config.
+    /// `auto` is preserved so the MCP client can probe 2026-07-28 and fall
+    /// back to 2025-11-25 during `initialize`.
     #[test]
-    fn mcp_protocol_auto_is_normalized_to_legacy() {
+    fn mcp_protocol_auto_is_preserved() {
         let direct: McpProtocol = serde_json::from_str("\"auto\"").unwrap();
-        assert_eq!(direct, McpProtocol::Legacy);
-        assert_eq!(direct.revision(), "2025-11-25");
+        assert_eq!(direct, McpProtocol::Auto);
+        assert_eq!(direct.revision(), "auto");
 
-        // The same normalization applies through the server config field that
-        // `opencode-server` reads when building the runtime MCP configuration.
         let server: McpServer =
             serde_json::from_str(r#"{"command":["mcp-server"],"protocol":"auto"}"#).unwrap();
-        assert_eq!(server.protocol, Some(McpProtocol::Legacy));
+        assert_eq!(server.protocol, Some(McpProtocol::Auto));
         assert_eq!(
             server.protocol.map(|p| p.revision().to_string()),
-            Some("2025-11-25".to_string())
+            Some("auto".to_string())
         );
     }
 
