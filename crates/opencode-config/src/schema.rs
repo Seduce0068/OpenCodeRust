@@ -270,6 +270,9 @@ pub struct Config {
     /// Media handling configuration (upstream `Config.Info.media`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaConfig>,
+    /// Named local directories or Git repositories available as external context (upstream `Config.Info.references`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references: Option<HashMap<String, ReferenceEntry>>,
 
     // `instructions: []` も `plugin: []` と同じく明示的なクリア命令なので、
     // 空配列であっても書き戻す（presence bit で判定する）。
@@ -350,6 +353,7 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "tool_output",
         "warming",
         "media",
+        "references",
         "instructions",
         "layout",
         "permission",
@@ -710,6 +714,14 @@ static NESTED_SCHEMAS: &[(&str, NestedKeySchema)] = &[
             unknown_child: None,
         },
     ),
+    (
+        "reference",
+        NestedKeySchema {
+            known: &["repository", "branch", "path", "description", "hidden"],
+            children: &[],
+            unknown_child: None,
+        },
+    ),
 ];
 
 /// 固定スキーマ名から既知キー集合を引く。
@@ -744,6 +756,7 @@ pub(crate) fn nested_root_child(key: &str) -> Option<NestedValueSchema> {
         "tool_output" => NestedValueSchema::Struct("tool_output"),
         "warming" => NestedValueSchema::Struct("warming"),
         "media" => NestedValueSchema::Struct("media"),
+        "references" => NestedValueSchema::UserMapStruct("reference"),
         _ => return None,
     })
 }
@@ -2036,6 +2049,37 @@ pub struct MediaImageConfig {
     pub max_base64_bytes: Option<std::num::NonZeroU64>,
 }
 
+/// External context reference entry (upstream `Config.Reference.Entry`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ReferenceEntry {
+    Shorthand(String),
+    Git(ReferenceGitConfig),
+    Local(ReferenceLocalConfig),
+}
+
+/// Git repository reference entry (upstream `Config.Reference.Git`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReferenceGitConfig {
+    pub repository: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+/// Local directory reference entry (upstream `Config.Reference.Local`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReferenceLocalConfig {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ExperimentalConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2809,6 +2853,7 @@ impl Config {
         merge_option_deep(&mut self.tool_output, other.tool_output);
         merge_option_deep(&mut self.warming, other.warming);
         merge_option_deep(&mut self.media, other.media);
+        merge_option_map_overwrite_values(&mut self.references, other.references);
         merge_option_replace(&mut self.layout, other.layout);
         merge_option_deep(&mut self.permission, other.permission);
         merge_option_map_overwrite_values(&mut self.tools, other.tools);
@@ -4599,6 +4644,50 @@ mod tests {
             serde_json::from_str::<Config>(r#"{"media": {"image": {"max_base64_bytes": 0}}}"#)
                 .is_err(),
             "zero max_base64_bytes must be rejected"
+        );
+    }
+
+    #[test]
+    fn parses_merges_and_registers_references() {
+        assert!(known_config_keys().contains(&"references"));
+        assert!(matches!(
+            nested_root_child("references"),
+            Some(NestedValueSchema::UserMapStruct("reference"))
+        ));
+        let schema = nested_schema("reference").expect("reference nested schema");
+        assert_eq!(
+            schema.known,
+            &["repository", "branch", "path", "description", "hidden"]
+        );
+        assert!(schema.unknown_child.is_none());
+
+        let mut base: Config = serde_json::from_str(
+            r#"{"references": {"docs": "https://example.com/repo.git", "local": {"path": "../notes", "hidden": true}}}"#,
+        )
+        .unwrap();
+        let overlay: Config = serde_json::from_str(
+            r#"{"references": {"docs": {"repository": "owner/repo", "branch": "main", "description": "API docs"}}}"#,
+        )
+        .unwrap();
+        base.merge(overlay);
+        let refs = base.references.expect("references merged");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(
+            refs.get("docs"),
+            Some(&ReferenceEntry::Git(ReferenceGitConfig {
+                repository: "owner/repo".to_string(),
+                branch: Some("main".to_string()),
+                description: Some("API docs".to_string()),
+                hidden: None,
+            }))
+        );
+        assert_eq!(
+            refs.get("local"),
+            Some(&ReferenceEntry::Local(ReferenceLocalConfig {
+                path: "../notes".to_string(),
+                description: None,
+                hidden: Some(true),
+            }))
         );
     }
 

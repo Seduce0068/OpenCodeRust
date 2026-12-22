@@ -3085,12 +3085,12 @@ mod tests {
                 "model": "known-key",
                 "security": {"strictPermissionChecks": true},
                 "storage": {"gcBufferMb": 4096},
-                "references": {"gemini": {"secret-looking": "DO-NOT-LOG-ME"}}
+                "refs_unknown": {"gemini": {"secret-looking": "DO-NOT-LOG-ME"}}
             }"#,
         )
         .unwrap();
         let unknown = unknown_config_keys(&value);
-        assert_eq!(unknown, vec!["references", "security", "storage"]);
+        assert_eq!(unknown, vec!["refs_unknown", "security", "storage"]);
         // No config value must ever be included in the warning payload.
         assert!(unknown.iter().all(|key| !key.contains("DO-NOT-LOG-ME")));
     }
