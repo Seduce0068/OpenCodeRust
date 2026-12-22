@@ -119,8 +119,7 @@ pub const DEFAULT_STARTUP_MS: u64 = 30_000;
 pub const DEFAULT_CATALOG_MS: u64 = 30_000;
 pub const DEFAULT_EXECUTION_MS: u64 = 43_200_000;
 
-/// Protocol revision sent by default and used when a caller selects the
-/// unimplemented `auto` negotiation mode.
+/// Protocol negotiation mode and revisions used during `initialize`.
 const AUTO_PROTOCOL_MODE: &str = "auto";
 const LEGACY_PROTOCOL_REVISION: &str = "2025-11-25";
 const V2026_PROTOCOL_REVISION: &str = "2026-07-28";
@@ -1471,6 +1470,139 @@ mod tests {
         let client = McpClient::new("test-server".to_string(), Arc::new(McpToolRegistry::new()))
             .with_protocol_version("auto");
         assert_eq!(client.protocol_version, AUTO_PROTOCOL_MODE);
+    }
+
+    struct RecordingMockTransport {
+        sent_versions: Arc<Mutex<Vec<String>>>,
+        responses: Mutex<VecDeque<JsonRpcMessage>>,
+    }
+
+    #[async_trait]
+    impl McpTransport for RecordingMockTransport {
+        async fn send(&self, request: &JsonRpcRequest) -> Result<(), McpClientError> {
+            if request.method == "initialize" {
+                let version = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.sent_versions.lock().await.push(version);
+            }
+            Ok(())
+        }
+
+        async fn send_notification(
+            &self,
+            _notification: &JsonRpcNotification,
+        ) -> Result<(), McpClientError> {
+            Ok(())
+        }
+
+        async fn receive(&self) -> Result<Option<JsonRpcMessage>, McpClientError> {
+            Ok(self.responses.lock().await.pop_front())
+        }
+
+        async fn close(&self) -> Result<(), McpClientError> {
+            Ok(())
+        }
+    }
+
+    fn init_ok_response(id: u64, version: &str) -> JsonRpcMessage {
+        JsonRpcMessage::Response(JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(serde_json::json!({
+                "protocolVersion": version,
+                "capabilities": {},
+                "serverInfo": { "name": "mock", "version": "1.0.0" }
+            })),
+            error: None,
+        })
+    }
+
+    fn init_err_response(id: u64, code: i32, message: &str) -> JsonRpcMessage {
+        JsonRpcMessage::Response(JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code,
+                message: message.to_string(),
+                data: None,
+            }),
+        })
+    }
+
+    #[tokio::test]
+    async fn initialize_auto_uses_v2026_when_accepted() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let transport = RecordingMockTransport {
+            sent_versions: sent.clone(),
+            responses: Mutex::new(VecDeque::from(vec![init_ok_response(
+                1,
+                V2026_PROTOCOL_REVISION,
+            )])),
+        };
+        let client = McpClient::new("test-server".to_string(), Arc::new(McpToolRegistry::new()))
+            .with_protocol_version("auto");
+        *client.transport.lock().await = Some(Arc::new(transport));
+
+        client
+            .initialize()
+            .await
+            .expect("auto initialize should succeed");
+        assert_eq!(sent.lock().await.as_slice(), &[V2026_PROTOCOL_REVISION]);
+        assert!(*client.initialized.read().await);
+    }
+
+    #[tokio::test]
+    async fn initialize_auto_falls_back_to_legacy_on_version_rejection() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let transport = RecordingMockTransport {
+            sent_versions: sent.clone(),
+            responses: Mutex::new(VecDeque::from(vec![
+                init_err_response(1, -32602, "Unsupported protocol version: 2026-07-28"),
+                init_ok_response(2, LEGACY_PROTOCOL_REVISION),
+            ])),
+        };
+        let client = McpClient::new("test-server".to_string(), Arc::new(McpToolRegistry::new()))
+            .with_protocol_version("auto");
+        *client.transport.lock().await = Some(Arc::new(transport));
+
+        client
+            .initialize()
+            .await
+            .expect("auto initialize should fall back to legacy");
+        assert_eq!(
+            sent.lock().await.as_slice(),
+            &[V2026_PROTOCOL_REVISION, LEGACY_PROTOCOL_REVISION]
+        );
+        assert!(*client.initialized.read().await);
+    }
+
+    #[tokio::test]
+    async fn initialize_auto_does_not_fallback_on_unrelated_server_error() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let transport = RecordingMockTransport {
+            sent_versions: sent.clone(),
+            responses: Mutex::new(VecDeque::from(vec![
+                init_err_response(1, -32000, "Unauthorized"),
+                init_ok_response(2, LEGACY_PROTOCOL_REVISION),
+            ])),
+        };
+        let client = McpClient::new("test-server".to_string(), Arc::new(McpToolRegistry::new()))
+            .with_protocol_version("auto");
+        *client.transport.lock().await = Some(Arc::new(transport));
+
+        let err = client
+            .initialize()
+            .await
+            .expect_err("unrelated server error must not trigger fallback");
+        assert!(matches!(err, McpClientError::ServerError(_)));
+        assert_eq!(sent.lock().await.as_slice(), &[V2026_PROTOCOL_REVISION]);
+        assert!(!*client.initialized.read().await);
     }
 
     #[test]
