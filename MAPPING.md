@@ -10,6 +10,7 @@ tags:
 verified:
   by: dsh
   at: "2026-11-19T07:33:31+09:00"
+updated: "2026-12-22T15:48:00+09:00"
 ---
 
 ## 文書の位置付け
@@ -326,32 +327,34 @@ system prompt とツール定義が渡らないため応答品質が `/prompt` �
 speculative) になるため M-46 では見送り、現状維持と本節での明記を選んだ。
 M-38 で AbortHandle 保持が見送り済みである点も変更リスクの一因である。
 
-### 2026-12-22 上流スナップショット実測 (`dev` `e3ebfe8d` / `v2.6.6`)
+## 2026-12-22 上流スナップショット実測 (`dev` `e3ebfe8d` / `v2.6.6`)
 
-`gh api` で `anomalyco/opencode` を直接参照し、P-06 (2026-10-31, `9c7bc2f42f`) 以降の変化を追記する。
+`gh api` で `anomalyco/opencode` を直接参照し、P-06 (2026-10-31, `9c7bc2f42f`) との差分および P-06 表で未記載だった既存キーを記録する。
 
 - 最新リリース: `v2.6.6` (2026-12-20T07:28:46Z)
 - `dev` HEAD: `e3ebfe8d80900824b38407fdc07a90cf8782a247` (2026-12-22T05:41:56Z)
-- `packages/` (30 ディレクトリ):
+- `packages/` (31 ディレクトリ):
   `ai`, `ai-rs`, `cli`, `cli-rs`, `client`, `codemode`, `core`, `data`, `desktop`,
   `effect-drizzle-sqlite`, `http-recorder`, `httpapi-codegen`, `identity`, `latex`,
   `locale`, `merman`, `nav-menus`, `plugin`, `plugin-browser`, `plugins`,
-  `process-daemon`, `protocol`, `schema`, `sdk`, `server`, `simulation`, `theme`,
-  `tui`, `ui`, `util`
-- `packages/protocol/src/groups/` (43 エントリ: `.ts` 42 件 + `experimental/browser-tunnel.ts`):
-  従来のローカル記録 (36 ファイル) に対して、`automation.ts`, `blob.ts`, `flag.ts`,
-  `job.ts`, `machine.ts`, `push.ts`, `reference.ts`, `space.ts`, `usage.ts`,
-  `worktree.ts` などが確認された。
-- `packages/schema/src/config.ts` の追加トップレベルキー (P-06 時点の 6 キー以降):
+  `process-daemon`, `protocol`, `schema`, `script`, `sdk`, `server`, `simulation`,
+  `theme`, `tui`, `ui`, `util`
+  (過去の本文にある 32 / 34 件などの記述は別時点・別 commit 基準の記録)
+- `packages/protocol/src/groups/` (直下 43 エントリ: `.ts` 42 件 + `experimental/` ディレクトリ;
+  配下の `experimental/browser-tunnel.ts` を含め `.ts` 総数 43 ファイル):
+  従来のローカル記録 (36 ファイル・直接照合は `external_required`) を上流直接確認で更新し、
+  `automation.ts`, `blob.ts`, `flag.ts`, `job.ts`, `machine.ts`, `push.ts`,
+  `reference.ts`, `space.ts`, `usage.ts`, `worktree.ts` などが確認された。
+- `packages/schema/src/config.ts` のトップレベルキー (P-06 `9c7bc2f42f` との比較):
 
-| upstream キー | upstream 型 | 備考 |
-| --- | --- | --- |
-| `automations` | `Boolean?` | timer / cron / MCP push 駆動の自動化 (既定 `true`) |
-| `media` | `ConfigMedia.Info?` | メディア処理設定 |
-| `tool_output` | `ConfigToolOutput.Info?` | ツール出力の truncation 閾値 |
-| `references` | `ConfigReference.Info?` | 外部コンテキスト用のローカルディレクトリ / Git リポ |
-| `warming` | `ConfigWarming.Warming?` | 直近アクティブセッションの warm 維持 (既定 `false`) |
-| `identities` | `Record<String, ConfigIdentity.Info>?` | IdP トークン取得定義 |
+| upstream キー | 区分 | upstream 型 | 備考 |
+| --- | --- | --- | --- |
+| `automations` | P-06 以降の新規追加 | `Boolean?` | timer / cron / MCP push 駆動の自動化 (既定 `true`) |
+| `identities` | P-06 以降の新規追加 | `Record<String, ConfigIdentity.Info>?` | IdP トークン取得定義 |
+| `media` | P-06 時点で既存・表未記載 | `ConfigMedia.Info?` | メディア処理設定 |
+| `tool_output` | P-06 時点で既存・表未記載 | `ConfigToolOutput.Info?` | ツール出力の truncation 閾値 |
+| `references` | P-06 時点で既存・表未記載 | `ConfigReference.Info?` | 外部コンテキスト用のローカルディレクトリ / Git リポ |
+| `warming` | P-06 時点で既存・表未記載 | `ConfigWarming.Warming?` | 直近アクティブセッションの warm 維持 (既定 `false`) |
 
 上記 6 キーの Rust `Config` への反映・runtime 配線は未実施。
 なお `Config.keybinds` の TUI 配線は PR #21 (`feat/wire-config-keybinds`) で対応中。
