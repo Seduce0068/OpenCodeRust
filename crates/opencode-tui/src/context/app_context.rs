@@ -341,6 +341,10 @@ impl AppContext {
             self.set_agent(agent.to_string());
         }
 
+        if let Some(keybinds) = config.keybinds.as_ref() {
+            self.keybind.write().apply_config(keybinds);
+        }
+
         // config.layout (opencode_config::LayoutMode::Auto / Stretch) は
         // AppContext に対応フィールドが無いためスキップする。
     }
@@ -1025,6 +1029,31 @@ mod tests {
         // set_theme_by_name は未知名で false を返し、状態を変えない。
         assert_eq!(context.current_theme_name(), initial_theme);
         assert!(!context.set_theme_by_name("definitely-unknown-theme"));
+    }
+
+    #[test]
+    fn apply_ui_config_applies_keybinds() {
+        let context = AppContext::new();
+        let config = opencode_config::Config {
+            keybinds: Some(opencode_config::KeybindsConfig {
+                sidebar_toggle: Some("alt+s".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        context.apply_ui_config(&config);
+
+        assert!(context.keybind.read().match_key(
+            "sidebar_toggle",
+            crossterm::event::KeyCode::Char('s'),
+            crossterm::event::KeyModifiers::ALT
+        ));
+        assert!(!context.keybind.read().match_key(
+            "sidebar_toggle",
+            crossterm::event::KeyCode::Char('s'),
+            crossterm::event::KeyModifiers::CONTROL
+        ));
     }
 
     // --- default_agent の反映（config.default_agent を TUI が読む）---

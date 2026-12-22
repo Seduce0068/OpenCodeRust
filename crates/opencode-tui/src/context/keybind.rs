@@ -93,6 +93,108 @@ impl Keybind {
             modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         }
     }
+
+    /// 設定ファイル上のキーバインド文字列 (例: `"ctrl+s"`, `"alt+enter"`, `"shift+tab"`, `"f2"`)
+    /// を [`Keybind`] へ変換する。
+    ///
+    /// カンマ区切りで複数候補が書かれている場合は先頭の非空要素を使う。
+    /// `"none"` は無効化を表すため `Ok(None)` を返す。`<leader>` 形式は単一キー未対応のため
+    /// `Err` を返し、呼び出し側で warn のうえ既存バインドを維持する。
+    pub fn parse_spec(spec: &str) -> Result<Option<Self>, String> {
+        let first = spec
+            .split(',')
+            .map(str::trim)
+            .find(|part| !part.is_empty())
+            .ok_or_else(|| "empty keybind specification".to_string())?;
+
+        if first.eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
+        if first.to_ascii_lowercase().contains("<leader>") {
+            return Err("leader sequence is not supported yet".to_string());
+        }
+
+        let mut modifiers = KeyModifiers::empty();
+        let mut key_token: Option<String> = None;
+
+        // 末尾の "++" や単独 "+" をリテラルの '+' キーとして扱えるようにトークン化する。
+        let normalized = if first == "+" {
+            vec!["+"]
+        } else if let Some(prefix) = first.strip_suffix("++") {
+            let mut parts: Vec<&str> = prefix.split('+').collect();
+            parts.push("+");
+            parts
+        } else {
+            first.split('+').collect()
+        };
+
+        for raw in normalized {
+            let token = raw.trim();
+            if token.is_empty() {
+                return Err(format!("invalid empty token in '{first}'"));
+            }
+            match token.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => modifiers |= KeyModifiers::CONTROL,
+                "alt" | "meta" | "opt" | "option" => modifiers |= KeyModifiers::ALT,
+                "shift" => modifiers |= KeyModifiers::SHIFT,
+                other => {
+                    if key_token.is_some() {
+                        return Err(format!("multiple key tokens in '{first}'"));
+                    }
+                    key_token = Some(other.to_string());
+                }
+            }
+        }
+
+        let key = key_token.ok_or_else(|| format!("missing key token in '{first}'"))?;
+        let code = match key.as_str() {
+            "enter" | "return" => KeyCode::Enter,
+            "esc" | "escape" => KeyCode::Esc,
+            "tab" => {
+                if modifiers.contains(KeyModifiers::SHIFT) {
+                    modifiers.remove(KeyModifiers::SHIFT);
+                    KeyCode::BackTab
+                } else {
+                    KeyCode::Tab
+                }
+            }
+            "backtab" => KeyCode::BackTab,
+            "backspace" | "bs" => KeyCode::Backspace,
+            "space" => KeyCode::Char(' '),
+            "del" | "delete" => KeyCode::Delete,
+            "ins" | "insert" => KeyCode::Insert,
+            "home" => KeyCode::Home,
+            "end" => KeyCode::End,
+            "pgup" | "pageup" => KeyCode::PageUp,
+            "pgdn" | "pagedown" => KeyCode::PageDown,
+            "up" => KeyCode::Up,
+            "down" => KeyCode::Down,
+            "left" => KeyCode::Left,
+            "right" => KeyCode::Right,
+            other => {
+                if let Some(rest) = other.strip_prefix('f') {
+                    if let Ok(n) = rest.parse::<u8>() {
+                        if (1..=24).contains(&n) {
+                            KeyCode::F(n)
+                        } else {
+                            return Err(format!("function key out of range in '{first}'"));
+                        }
+                    } else if other.chars().count() == 1 {
+                        KeyCode::Char('f')
+                    } else {
+                        return Err(format!("unknown key '{other}' in '{first}'"));
+                    }
+                } else if other.chars().count() == 1 {
+                    let c = other.chars().next().expect("checked single char");
+                    KeyCode::Char(c)
+                } else {
+                    return Err(format!("unknown key '{other}' in '{first}'"));
+                }
+            }
+        };
+
+        Ok(Some(Self::new(code, modifiers)))
+    }
 }
 
 impl std::fmt::Display for Keybind {
@@ -210,6 +312,73 @@ impl KeybindRegistry {
 
     pub fn register(&mut self, name: &str, keybind: Keybind) {
         self.bindings.insert(name.to_string(), keybind);
+    }
+
+    /// `Config.keybinds` の設定値を既存デフォルトの上へ適用する。
+    ///
+    /// - 未指定 (`None`) および空白のみの文字列はデフォルトを維持する。
+    /// - `"none"` は該当バインドを削除して無効化する。
+    /// - 解析できない指定 (未対応の `<leader>` 等) は warn を出してスキップする。
+    pub fn apply_config(&mut self, config: &opencode_config::KeybindsConfig) {
+        let mappings: [(&str, Option<&str>); 26] = [
+            ("app_exit", config.app_exit.as_deref()),
+            ("editor_open", config.editor_open.as_deref()),
+            ("sidebar_toggle", config.sidebar_toggle.as_deref()),
+            ("session_rename", config.session_rename.as_deref()),
+            ("session_delete", config.session_delete.as_deref()),
+            (
+                "session_interrupt",
+                config
+                    .session_interrupt
+                    .as_deref()
+                    .or(config.interrupt.as_deref()),
+            ),
+            ("session_parent", config.session_parent.as_deref()),
+            ("session_child_cycle", config.session_child_cycle.as_deref()),
+            (
+                "session_child_cycle_reverse",
+                config.session_child_cycle_reverse.as_deref(),
+            ),
+            ("command_list", config.command_list.as_deref()),
+            ("agent_cycle", config.agent_cycle.as_deref()),
+            ("agent_cycle_reverse", config.agent_cycle_reverse.as_deref()),
+            ("model_cycle", config.model_cycle_recent.as_deref()),
+            ("variant_cycle", config.variant_cycle.as_deref()),
+            ("input_clear", config.input_clear.as_deref()),
+            ("input_paste", config.input_paste.as_deref()),
+            (
+                "input_submit",
+                config.input_submit.as_deref().or(config.submit.as_deref()),
+            ),
+            ("input_newline", config.input_newline.as_deref()),
+            ("history_previous", config.history_previous.as_deref()),
+            ("history_next", config.history_next.as_deref()),
+            ("display_thinking", config.display_thinking.as_deref()),
+            ("tool_details", config.tool_details.as_deref()),
+            ("page_up", config.messages_page_up.as_deref()),
+            ("page_down", config.messages_page_down.as_deref()),
+            ("messages_first", config.messages_first.as_deref()),
+            ("messages_last", config.messages_last.as_deref()),
+        ];
+
+        for (name, spec) in mappings {
+            let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            match Keybind::parse_spec(spec) {
+                Ok(Some(kb)) => self.register(name, kb),
+                Ok(None) => {
+                    self.bindings.remove(name);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        keybind = name,
+                        reason = %err,
+                        "Ignoring unsupported keybind override from config"
+                    );
+                }
+            }
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&Keybind> {
@@ -524,5 +693,67 @@ mod tests {
         assert!(registry.match_key("input_paste", KeyCode::Char('v'), KeyModifiers::CONTROL));
         assert!(!registry.match_key("variant_cycle", KeyCode::Char('v'), KeyModifiers::CONTROL));
         assert!(registry.match_key("variant_cycle", KeyCode::Char('v'), KeyModifiers::ALT));
+    }
+
+    #[test]
+    fn keybind_parse_spec_handles_common_formats() {
+        assert_eq!(
+            Keybind::parse_spec("ctrl+s"),
+            Ok(Some(Keybind::ctrl(KeyCode::Char('s'))))
+        );
+        assert_eq!(
+            Keybind::parse_spec("  ALT + Enter "),
+            Ok(Some(Keybind::alt(KeyCode::Enter)))
+        );
+        assert_eq!(
+            Keybind::parse_spec("ctrl+shift+c"),
+            Ok(Some(Keybind::ctrl_shift(KeyCode::Char('c'))))
+        );
+        assert_eq!(
+            Keybind::parse_spec("shift+tab"),
+            Ok(Some(Keybind::key(KeyCode::BackTab)))
+        );
+        assert_eq!(
+            Keybind::parse_spec("f12"),
+            Ok(Some(Keybind::key(KeyCode::F(12))))
+        );
+        assert_eq!(
+            Keybind::parse_spec("pgup,pageup"),
+            Ok(Some(Keybind::key(KeyCode::PageUp)))
+        );
+        assert_eq!(Keybind::parse_spec("none"), Ok(None));
+        assert!(Keybind::parse_spec("<leader>s").is_err());
+        assert!(Keybind::parse_spec("ctrl+").is_err());
+        assert!(Keybind::parse_spec("").is_err());
+    }
+
+    #[test]
+    fn registry_apply_config_overrides_unbinds_and_ignores_invalid() {
+        let mut registry = KeybindRegistry::new();
+        let cfg = opencode_config::KeybindsConfig {
+            sidebar_toggle: Some("alt+b".to_string()),
+            messages_page_up: Some("ctrl+u".to_string()),
+            display_thinking: Some("none".to_string()),
+            tool_details: Some("<leader>t".to_string()),
+            interrupt: Some("ctrl+g".to_string()),
+            ..Default::default()
+        };
+
+        registry.apply_config(&cfg);
+
+        assert!(registry.match_key("sidebar_toggle", KeyCode::Char('b'), KeyModifiers::ALT));
+        assert!(!registry.match_key("sidebar_toggle", KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(registry.match_key("page_up", KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(registry.get("display_thinking").is_none());
+        // 未対応指定はデフォルト維持
+        assert!(registry.match_key("tool_details", KeyCode::Char('t'), KeyModifiers::ALT));
+        // レガシー interrupt フィールドの反映
+        assert!(registry.match_key(
+            "session_interrupt",
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL
+        ));
+        // 未指定はデフォルト維持
+        assert!(registry.match_key("app_exit", KeyCode::Char('c'), KeyModifiers::CONTROL));
     }
 }
