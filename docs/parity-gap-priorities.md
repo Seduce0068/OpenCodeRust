@@ -195,7 +195,7 @@ parity の達成や数値の突き合わせは主張しない。
 `packages/schema/src/config.ts` では P-06 (`9c7bc2f42f`) 以降の新規追加 2 キー
 (`automations`, `identities`) と、P-06 時点で既存だが表に未記載だった 4 キー
 (`media`, `tool_output`, `references`, `warming`) を確認した。
-詳細は `MAPPING.md` の「2026-12-22 上流スナップショット実測」を参照。
+上記 6 キーは Rust `Config` スキーマ受理済み（PR #25〜#31、runtime 動作配線は未実施）。詳細は `MAPPING.md` の「2026-12-22 上流スナップショット実測」を参照。
 `G-01`〜`G-12` の個別 HTTP パス照合と handler 実装詳細の精査は引き続き残作業。
 
 ## 検証の限界
