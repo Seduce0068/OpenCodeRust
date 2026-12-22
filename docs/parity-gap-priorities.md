@@ -13,6 +13,7 @@ generated:
 reviewed:
   by: "agent (self-review)"
   at: "2026-11-28T17:15:02+09:00"
+updated: "2026-12-22T15:48:00+09:00"
 status: draft
 ---
 
@@ -185,10 +186,22 @@ parity の達成や数値の突き合わせは主張しない。
   (external_required)。
 - (c) P-07 で外部確認を行い、G-03 の後に順序付ける。
 
+## 2026-12-22 上流直接確認メモ
+
+`anomalyco/opencode` (`v2.6.6` / `dev` `e3ebfe8d80900824b38407fdc07a90cf8782a247`) を
+`gh api` で直接参照し、`packages/` が 31 ディレクトリ (`script` を含む)、
+`packages/protocol/src/groups/` が直下 43 エントリ (`.ts` 42 件 +
+`experimental/` ディレクトリ; 配下の `experimental/browser-tunnel.ts` を含め `.ts` 総数 43 ファイル)、
+`packages/schema/src/config.ts` では P-06 (`9c7bc2f42f`) 以降の新規追加 2 キー
+(`automations`, `identities`) と、P-06 時点で既存だが表に未記載だった 4 キー
+(`media`, `tool_output`, `references`, `warming`) を確認した。
+詳細は `MAPPING.md` の「2026-12-22 上流スナップショット実測」を参照。
+`G-01`〜`G-12` の個別 HTTP パス照合と handler 実装詳細の精査は引き続き残作業。
+
 ## 検証の限界
 
-- 本表はローカルキャッシュと既存ドキュメントのみを根拠とする。
-  上流 checkout への access と npm registry の確認は行っていない。
+- G-01〜G-12 各節は 2026-11-28 時点のローカルキャッシュと既存ドキュメントを根拠とする。
+  2026-12-22 時点の `gh api` 直接確認は上記メモの範囲のみであり、npm registry の確認は行っていない。
 - 実際の markdownlint / OKF validator は親が実施する。
   本作成時点では形式は提案の段階である。
 - `.env` と秘密情報は読んでいない。音声データの外部送信も行っていない。
