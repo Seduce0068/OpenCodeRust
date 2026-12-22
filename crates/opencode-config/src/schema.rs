@@ -670,6 +670,14 @@ static NESTED_SCHEMAS: &[(&str, NestedKeySchema)] = &[
             unknown_child: None,
         },
     ),
+    (
+        "tool_output",
+        NestedKeySchema {
+            known: &["max_lines", "max_bytes"],
+            children: &[],
+            unknown_child: None,
+        },
+    ),
 ];
 
 /// 固定スキーマ名から既知キー集合を引く。
@@ -701,6 +709,7 @@ pub(crate) fn nested_root_child(key: &str) -> Option<NestedValueSchema> {
         "enterprise" => NestedValueSchema::Struct("enterprise"),
         "skills" => NestedValueSchema::Struct("skills"),
         "watcher" => NestedValueSchema::Struct("watcher"),
+        "tool_output" => NestedValueSchema::Struct("tool_output"),
         _ => return None,
     })
 }
@@ -4356,6 +4365,13 @@ mod tests {
             serde_json::from_str(r#"{"tool_output": {"max_lines": 500, "max_bytes": 4096}}"#)
                 .unwrap();
         assert!(known_config_keys().contains(&"tool_output"));
+        assert!(matches!(
+            nested_root_child("tool_output"),
+            Some(NestedValueSchema::Struct("tool_output"))
+        ));
+        let schema = nested_schema("tool_output").expect("tool_output nested schema");
+        assert_eq!(schema.known, &["max_lines", "max_bytes"]);
+        assert!(schema.unknown_child.is_none());
         let overlay: Config =
             serde_json::from_str(r#"{"tool_output": {"max_bytes": 8192}}"#).unwrap();
         base.merge(overlay);
