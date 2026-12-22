@@ -261,6 +261,10 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lsp: Option<LspConfig>,
 
+    /// Tool output truncation thresholds (upstream `Config.Info.tool_output`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_output: Option<ToolOutputConfig>,
+
     // `instructions: []` も `plugin: []` と同じく明示的なクリア命令なので、
     // 空配列であっても書き戻す（presence bit で判定する）。
     #[serde(
@@ -337,6 +341,7 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "mcp",
         "formatter",
         "lsp",
+        "tool_output",
         "instructions",
         "layout",
         "permission",
@@ -1937,6 +1942,16 @@ pub struct CompactionConfig {
     pub reserved: Option<u64>,
 }
 
+/// Tool output truncation thresholds (`upstream Config.ToolOutput.Info`).
+/// Both fields are positive integers (`>= 1`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ToolOutputConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<std::num::NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<std::num::NonZeroU64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ExperimentalConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2619,6 +2634,13 @@ impl DeepMerge for CompactionConfig {
     }
 }
 
+impl DeepMerge for ToolOutputConfig {
+    fn deep_merge(&mut self, other: Self) {
+        merge_option_replace(&mut self.max_lines, other.max_lines);
+        merge_option_replace(&mut self.max_bytes, other.max_bytes);
+    }
+}
+
 impl DeepMerge for ExperimentalConfig {
     fn deep_merge(&mut self, other: Self) {
         merge_option_replace(&mut self.disable_paste_summary, other.disable_paste_summary);
@@ -2664,6 +2686,7 @@ impl Config {
         merge_option_deep(&mut self.mcp, other.mcp);
         merge_option_deep(&mut self.formatter, other.formatter);
         merge_option_deep(&mut self.lsp, other.lsp);
+        merge_option_deep(&mut self.tool_output, other.tool_output);
         merge_option_replace(&mut self.layout, other.layout);
         merge_option_deep(&mut self.permission, other.permission);
         merge_option_map_overwrite_values(&mut self.tools, other.tools);
@@ -4324,6 +4347,36 @@ mod tests {
         assert_eq!(
             serialized.get("automations"),
             Some(&serde_json::json!(false))
+        );
+    }
+
+    #[test]
+    fn parses_merges_and_validates_tool_output() {
+        let mut base: Config =
+            serde_json::from_str(r#"{"tool_output": {"max_lines": 500, "max_bytes": 4096}}"#)
+                .unwrap();
+        assert!(known_config_keys().contains(&"tool_output"));
+        let overlay: Config =
+            serde_json::from_str(r#"{"tool_output": {"max_bytes": 8192}}"#).unwrap();
+        base.merge(overlay);
+
+        let tool_output = base.tool_output.as_ref().expect("tool_output");
+        assert_eq!(tool_output.max_lines.map(u64::from), Some(500));
+        assert_eq!(tool_output.max_bytes.map(u64::from), Some(8192));
+
+        let serialized = serde_json::to_value(&base).unwrap();
+        assert_eq!(
+            serialized.get("tool_output"),
+            Some(&serde_json::json!({"max_lines": 500, "max_bytes": 8192}))
+        );
+
+        assert!(
+            serde_json::from_str::<Config>(r#"{"tool_output": {"max_lines": 0}}"#).is_err(),
+            "zero max_lines must be rejected"
+        );
+        assert!(
+            serde_json::from_str::<Config>(r#"{"tool_output": {"max_bytes": 0}}"#).is_err(),
+            "zero max_bytes must be rejected"
         );
     }
 
