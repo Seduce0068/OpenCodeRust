@@ -264,6 +264,9 @@ pub struct Config {
     /// Tool output truncation thresholds (upstream `Config.Info.tool_output`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_output: Option<ToolOutputConfig>,
+    /// Session keep-alive warming configuration (upstream `Config.Info.warming`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warming: Option<WarmingConfig>,
 
     // `instructions: []` も `plugin: []` と同じく明示的なクリア命令なので、
     // 空配列であっても書き戻す（presence bit で判定する）。
@@ -342,6 +345,7 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "formatter",
         "lsp",
         "tool_output",
+        "warming",
         "instructions",
         "layout",
         "permission",
@@ -678,6 +682,14 @@ static NESTED_SCHEMAS: &[(&str, NestedKeySchema)] = &[
             unknown_child: None,
         },
     ),
+    (
+        "warming",
+        NestedKeySchema {
+            known: &["prompt", "interval", "duration"],
+            children: &[],
+            unknown_child: None,
+        },
+    ),
 ];
 
 /// 固定スキーマ名から既知キー集合を引く。
@@ -710,6 +722,7 @@ pub(crate) fn nested_root_child(key: &str) -> Option<NestedValueSchema> {
         "skills" => NestedValueSchema::Struct("skills"),
         "watcher" => NestedValueSchema::Struct("watcher"),
         "tool_output" => NestedValueSchema::Struct("tool_output"),
+        "warming" => NestedValueSchema::Struct("warming"),
         _ => return None,
     })
 }
@@ -1961,6 +1974,27 @@ pub struct ToolOutputConfig {
     pub max_bytes: Option<std::num::NonZeroU64>,
 }
 
+/// Session keep-alive warming settings (`upstream Config.Warming`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum WarmingConfig {
+    Enabled(bool),
+    Options(WarmingOptions),
+}
+
+/// Detailed session keep-alive warming options (`upstream Config.Warming.Info`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct WarmingOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Idle time between keep-alive requests (`"auto"` or duration string).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+    /// Duration string after the last active request to keep a session warm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ExperimentalConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2650,6 +2684,27 @@ impl DeepMerge for ToolOutputConfig {
     }
 }
 
+impl DeepMerge for WarmingOptions {
+    fn deep_merge(&mut self, other: Self) {
+        merge_option_replace(&mut self.prompt, other.prompt);
+        merge_option_replace(&mut self.interval, other.interval);
+        merge_option_replace(&mut self.duration, other.duration);
+    }
+}
+
+impl DeepMerge for WarmingConfig {
+    fn deep_merge(&mut self, other: Self) {
+        match (self, other) {
+            (WarmingConfig::Options(base), WarmingConfig::Options(overlay)) => {
+                base.deep_merge(overlay);
+            }
+            (slot, overlay) => {
+                *slot = overlay;
+            }
+        }
+    }
+}
+
 impl DeepMerge for ExperimentalConfig {
     fn deep_merge(&mut self, other: Self) {
         merge_option_replace(&mut self.disable_paste_summary, other.disable_paste_summary);
@@ -2696,6 +2751,7 @@ impl Config {
         merge_option_deep(&mut self.formatter, other.formatter);
         merge_option_deep(&mut self.lsp, other.lsp);
         merge_option_deep(&mut self.tool_output, other.tool_output);
+        merge_option_deep(&mut self.warming, other.warming);
         merge_option_replace(&mut self.layout, other.layout);
         merge_option_deep(&mut self.permission, other.permission);
         merge_option_map_overwrite_values(&mut self.tools, other.tools);
@@ -4394,6 +4450,43 @@ mod tests {
             serde_json::from_str::<Config>(r#"{"tool_output": {"max_bytes": 0}}"#).is_err(),
             "zero max_bytes must be rejected"
         );
+    }
+
+    #[test]
+    fn parses_merges_and_registers_warming() {
+        assert!(known_config_keys().contains(&"warming"));
+        assert!(matches!(
+            nested_root_child("warming"),
+            Some(NestedValueSchema::Struct("warming"))
+        ));
+        let schema = nested_schema("warming").expect("warming nested schema");
+        assert_eq!(schema.known, &["prompt", "interval", "duration"]);
+        assert!(schema.unknown_child.is_none());
+
+        let enabled: Config = serde_json::from_str(r#"{"warming": true}"#).unwrap();
+        assert_eq!(enabled.warming, Some(WarmingConfig::Enabled(true)));
+
+        let mut base: Config = serde_json::from_str(
+            r#"{"warming": {"prompt": "ping", "interval": "auto", "duration": "30 minutes"}}"#,
+        )
+        .unwrap();
+        let overlay: Config =
+            serde_json::from_str(r#"{"warming": {"interval": "5 minutes"}}"#).unwrap();
+        base.merge(overlay);
+        assert_eq!(
+            base.warming,
+            Some(WarmingConfig::Options(WarmingOptions {
+                prompt: Some("ping".to_string()),
+                interval: Some("5 minutes".to_string()),
+                duration: Some("30 minutes".to_string()),
+            }))
+        );
+
+        let disable: Config = serde_json::from_str(r#"{"warming": false}"#).unwrap();
+        base.merge(disable);
+        assert_eq!(base.warming, Some(WarmingConfig::Enabled(false)));
+        let serialized = serde_json::to_value(&base).unwrap();
+        assert_eq!(serialized.get("warming"), Some(&serde_json::json!(false)));
     }
 
     /// Regression: a global legacy `provider.x` must not shadow a project
