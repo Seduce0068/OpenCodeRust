@@ -326,6 +326,36 @@ system prompt とツール定義が渡らないため応答品質が `/prompt` �
 speculative) になるため M-46 では見送り、現状維持と本節での明記を選んだ。
 M-38 で AbortHandle 保持が見送り済みである点も変更リスクの一因である。
 
+### 2026-12-22 上流スナップショット実測 (`dev` `e3ebfe8d` / `v2.6.6`)
+
+`gh api` で `anomalyco/opencode` を直接参照し、P-06 (2026-10-31, `9c7bc2f42f`) 以降の変化を追記する。
+
+- 最新リリース: `v2.6.6` (2026-12-20T07:28:46Z)
+- `dev` HEAD: `e3ebfe8d80900824b38407fdc07a90cf8782a247` (2026-12-22T05:41:56Z)
+- `packages/` (30 ディレクトリ):
+  `ai`, `ai-rs`, `cli`, `cli-rs`, `client`, `codemode`, `core`, `data`, `desktop`,
+  `effect-drizzle-sqlite`, `http-recorder`, `httpapi-codegen`, `identity`, `latex`,
+  `locale`, `merman`, `nav-menus`, `plugin`, `plugin-browser`, `plugins`,
+  `process-daemon`, `protocol`, `schema`, `sdk`, `server`, `simulation`, `theme`,
+  `tui`, `ui`, `util`
+- `packages/protocol/src/groups/` (43 エントリ: `.ts` 42 件 + `experimental/browser-tunnel.ts`):
+  従来のローカル記録 (36 ファイル) に対して、`automation.ts`, `blob.ts`, `flag.ts`,
+  `job.ts`, `machine.ts`, `push.ts`, `reference.ts`, `space.ts`, `usage.ts`,
+  `worktree.ts` などが確認された。
+- `packages/schema/src/config.ts` の追加トップレベルキー (P-06 時点の 6 キー以降):
+
+| upstream キー | upstream 型 | 備考 |
+| --- | --- | --- |
+| `automations` | `Boolean?` | timer / cron / MCP push 駆動の自動化 (既定 `true`) |
+| `media` | `ConfigMedia.Info?` | メディア処理設定 |
+| `tool_output` | `ConfigToolOutput.Info?` | ツール出力の truncation 閾値 |
+| `references` | `ConfigReference.Info?` | 外部コンテキスト用のローカルディレクトリ / Git リポ |
+| `warming` | `ConfigWarming.Warming?` | 直近アクティブセッションの warm 維持 (既定 `false`) |
+| `identities` | `Record<String, ConfigIdentity.Info>?` | IdP トークン取得定義 |
+
+上記 6 キーの Rust `Config` への反映・runtime 配線は未実施。
+なお `Config.keybinds` の TUI 配線は PR #21 (`feat/wire-config-keybinds`) で対応中。
+
 ## 更新手順
 
 upstream を更新したら、本表の commit 記録を更新し、対応と欠落の状態を

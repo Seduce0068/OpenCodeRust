@@ -185,6 +185,16 @@ parity の達成や数値の突き合わせは主張しない。
   (external_required)。
 - (c) P-07 で外部確認を行い、G-03 の後に順序付ける。
 
+## 2026-12-22 上流直接確認メモ
+
+`anomalyco/opencode` (`v2.6.6` / `dev` `e3ebfe8d80900824b38407fdc07a90cf8782a247`) を
+`gh api` で直接参照し、`packages/protocol/src/groups/` が 43 エントリ
+(`.ts` 42 件 + `experimental/browser-tunnel.ts`)、
+`packages/schema/src/config.ts` に新規 6 キー (`automations`, `media`,
+`tool_output`, `references`, `warming`, `identities`) が追加されていることを確認した。
+詳細は `MAPPING.md` の「2026-12-22 上流スナップショット実測」を参照。
+`G-01`〜`G-12` の個別 HTTP パス照合と handler 実装詳細の精査は引き続き残作業。
+
 ## 検証の限界
 
 - 本表はローカルキャッシュと既存ドキュメントのみを根拠とする。
