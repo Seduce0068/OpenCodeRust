@@ -4123,8 +4123,43 @@ async fn summarize_session(
     not_implemented("summarize")
 }
 
-async fn session_unrevert(Path(_id): Path<String>) -> Response {
-    not_implemented("unrevert")
+async fn session_unrevert(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<SessionInfo>> {
+    // Snapshot restore is blocking git IO, so read what is needed under the
+    // lock, drop it, and only reacquire it to clear the revert state.
+    let (directory, snapshot) = {
+        let sessions = state.sessions.lock().await;
+        let session = sessions
+            .get(&id)
+            .ok_or_else(|| ApiError::SessionNotFound(id.clone()))?;
+        match session.revert.as_ref() {
+            Some(revert) => (session.directory.clone(), revert.snapshot.clone()),
+            // Idempotent: no revert state means there is nothing to undo, and
+            // no Updated event should be emitted.
+            None => return Ok(Json(session_to_info(session))),
+        }
+    };
+
+    if let Some(snapshot) = snapshot {
+        let directory = std::path::PathBuf::from(directory);
+        tokio::task::spawn_blocking(move || {
+            opencode_session::snapshot::Snapshot::restore(&directory, &snapshot)
+        })
+        .await
+        .map_err(|_| ApiError::InternalError("snapshot restore task failed".to_string()))?
+        .map_err(|_| ApiError::InternalError("snapshot restore failed".to_string()))?;
+    }
+
+    let mut sessions = state.sessions.lock().await;
+    let updated = sessions
+        .clear_revert(&id)
+        .ok_or_else(|| ApiError::SessionNotFound(id.clone()))?;
+    let info = session_to_info(&updated);
+    drop(sessions);
+    persist_sessions_if_enabled(&state).await;
+    Ok(Json(info))
 }
 
 #[derive(Debug, Deserialize)]
@@ -10087,7 +10122,7 @@ mod abort_tests {
 }
 
 #[cfg(test)]
-mod experimental_not_implemented_tests {
+mod experimental_and_revert_route_tests {
     use super::*;
 
     async fn assert_not_implemented(response: Response, operation: &str) {
@@ -10184,9 +10219,59 @@ mod experimental_not_implemented_tests {
     }
 
     #[tokio::test]
-    async fn session_unrevert_returns_501() {
-        let response = session_unrevert(Path("session-1".to_string())).await;
-        assert_not_implemented(response, "unrevert").await;
+    async fn session_unrevert_restores_snapshot_and_clears_revert() {
+        use opencode_session::snapshot::Snapshot;
+
+        let dir = std::env::temp_dir().join(format!("ocr-unrevert-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("note.txt"), "original").expect("write original");
+        let snapshot = Snapshot::track(&dir).expect("track snapshot");
+        std::fs::write(dir.join("note.txt"), "changed").expect("write changed");
+
+        let state = Arc::new(ServerState::new());
+        let session_id = {
+            let mut sessions = state.sessions.lock().await;
+            let id = sessions
+                .create("default", dir.to_string_lossy().to_string())
+                .id;
+            sessions.set_revert(
+                &id,
+                opencode_session::SessionRevert {
+                    message_id: "msg_1".to_string(),
+                    part_id: None,
+                    snapshot: Some(snapshot),
+                    diff: None,
+                },
+            );
+            id
+        };
+
+        let info = session_unrevert(State(state.clone()), Path(session_id.clone()))
+            .await
+            .expect("unrevert succeeds");
+        assert!(info.0.revert.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("note.txt")).expect("read restored"),
+            "original"
+        );
+
+        let sessions = state.sessions.lock().await;
+        assert!(sessions
+            .get(&session_id)
+            .expect("session remains")
+            .revert
+            .is_none());
+        drop(sessions);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_unrevert_unknown_session_returns_404() {
+        let state = Arc::new(ServerState::new());
+        let error = session_unrevert(State(state), Path("session-missing".to_string()))
+            .await
+            .expect_err("unknown session must be rejected");
+        assert!(matches!(error, ApiError::SessionNotFound(_)));
     }
 
     #[tokio::test]
