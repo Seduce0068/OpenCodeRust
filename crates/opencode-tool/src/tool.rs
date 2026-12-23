@@ -6,6 +6,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use opencode_config::ToolOutputConfig;
+
 use crate::ToolRegistry;
 
 #[cfg(feature = "lsp")]
@@ -421,6 +423,7 @@ pub struct ToolContext {
     pub create_synthetic_message: Option<CreateSyntheticMessageCallback>,
     pub project_root: String,
     pub registry: Option<Arc<ToolRegistry>>,
+    pub tool_output: Option<ToolOutputConfig>,
     #[cfg(feature = "lsp")]
     pub lsp_registry: Option<Arc<LspClientRegistry>>,
 }
@@ -453,6 +456,7 @@ impl ToolContext {
             create_synthetic_message: None,
             project_root: directory,
             registry: None,
+            tool_output: None,
             #[cfg(feature = "lsp")]
             lsp_registry: None,
         }
@@ -471,6 +475,18 @@ impl ToolContext {
     pub fn with_registry(mut self, registry: Arc<ToolRegistry>) -> Self {
         self.registry = Some(registry);
         self
+    }
+
+    pub fn with_tool_output(mut self, tool_output: Option<ToolOutputConfig>) -> Self {
+        self.tool_output = tool_output;
+        self
+    }
+
+    /// Resolve effective `(max_lines, max_bytes)` tool output thresholds from
+    /// `Config.tool_output`, falling back to [`crate::truncation::MAX_LINES`]
+    /// and [`crate::truncation::MAX_BYTES`].
+    pub fn tool_output_limits(&self) -> (usize, usize) {
+        crate::truncation::resolve_limits(self.tool_output.as_ref())
     }
 
     #[cfg(feature = "lsp")]
@@ -837,6 +853,7 @@ impl std::fmt::Debug for ToolContext {
             .field("agent", &self.agent)
             .field("directory", &self.directory)
             .field("worktree", &self.worktree)
+            .field("tool_output", &self.tool_output)
             .finish()
     }
 }
@@ -1205,5 +1222,23 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_context_resolves_tool_output_limits_with_fallback() {
+        use std::num::NonZeroU64;
+
+        let default_ctx = ToolContext::new("s".into(), "m".into(), "/work".into());
+        assert!(default_ctx.tool_output.is_none());
+        assert_eq!(
+            default_ctx.tool_output_limits(),
+            (crate::truncation::MAX_LINES, crate::truncation::MAX_BYTES)
+        );
+
+        let custom_ctx = default_ctx.with_tool_output(Some(ToolOutputConfig {
+            max_lines: NonZeroU64::new(50),
+            max_bytes: NonZeroU64::new(1024),
+        }));
+        assert_eq!(custom_ctx.tool_output_limits(), (50, 1024));
     }
 }
