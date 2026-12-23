@@ -239,6 +239,10 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionsConfig>,
 
+    /// Ordered access policies (upstream `Config.Info.policies`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policies: Option<Vec<PolicyStatement>>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agents: Option<HashMap<String, AgentConfig>>,
 
@@ -353,6 +357,7 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "timezone",
         "automations",
         "permissions",
+        "policies",
         "agents",
         "mode",
         "agent",
@@ -591,6 +596,14 @@ static NESTED_SCHEMAS: &[(&str, NestedKeySchema)] = &[
         },
     ),
     (
+        "policy",
+        NestedKeySchema {
+            known: &["action", "resource", "effect"],
+            children: &[],
+            unknown_child: None,
+        },
+    ),
+    (
         "command",
         NestedKeySchema {
             known: &[
@@ -783,6 +796,7 @@ pub(crate) fn nested_root_child(key: &str) -> Option<NestedValueSchema> {
         "mcp" => NestedValueSchema::Struct("mcp"),
         "permission" => NestedValueSchema::UserMapOpaque,
         "permissions" => NestedValueSchema::ListOfStruct("permission_entry"),
+        "policies" => NestedValueSchema::ListOfStruct("policy"),
         "command" => NestedValueSchema::UserMapStruct("command"),
         "formatter" => NestedValueSchema::UserMapStruct("formatter"),
         "lsp" => NestedValueSchema::UserMapStruct("lsp"),
@@ -2030,6 +2044,24 @@ pub enum PermissionAction {
     Deny,
 }
 
+/// One ordered access-policy statement (upstream `Config.Policy.Info`).
+///
+/// `action` is kept as a string: upstream currently defines a closed literal
+/// set, but preserving an unknown future action is safer than failing startup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyStatement {
+    pub action: String,
+    pub resource: String,
+    pub effect: PolicyEffect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyEffect {
+    Allow,
+    Deny,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EnterpriseConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2938,6 +2970,7 @@ impl Config {
         merge_option_replace(&mut self.timezone, other.timezone);
         merge_option_replace(&mut self.automations, other.automations);
         merge_option_replace(&mut self.permissions, other.permissions);
+        merge_option_replace(&mut self.policies, other.policies);
         merge_option_map_deep_values(&mut self.agents, other.agents);
         merge_option_deep(&mut self.mode, other.mode);
         merge_option_deep(&mut self.agent, other.agent);
@@ -4554,13 +4587,50 @@ mod tests {
                 .map(|worktree| worktree.directory.as_str()),
             Some("../worktrees")
         );
+        assert_eq!(
+            config.policies.as_deref(),
+            Some(
+                &[PolicyStatement {
+                    action: "tool.use".to_string(),
+                    resource: "shell:git *".to_string(),
+                    effect: PolicyEffect::Deny,
+                }][..]
+            )
+        );
 
         let known = known_config_keys();
         assert!(known.contains(&"timezone"));
         assert!(known.contains(&"worktree"));
-        for key in ["policies", "update", "commands", "plugins"] {
+        assert!(known.contains(&"policies"));
+        for key in ["update", "commands", "plugins"] {
             assert!(!known.contains(&key), "{key} must stay unmapped");
         }
+    }
+
+    #[test]
+    fn policies_merge_and_round_trip_in_order() {
+        let mut base: Config = serde_json::from_str(
+            r#"{"policies":[{"action":"tool.use","resource":"bash","effect":"allow"}]}"#,
+        )
+        .unwrap();
+        let overlay: Config = serde_json::from_str(
+            r#"{"policies":[{"action":"tool.use","resource":"read","effect":"deny"}]}"#,
+        )
+        .unwrap();
+        base.merge(overlay);
+
+        let policies = base.policies.as_ref().expect("policies");
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].resource, "read");
+        assert_eq!(policies[0].effect, PolicyEffect::Deny);
+
+        let serialized = serde_json::to_value(&base).unwrap();
+        assert_eq!(serialized["policies"][0]["effect"], "deny");
+        let reloaded: Config = serde_json::from_value(serialized).unwrap();
+        assert_eq!(
+            reloaded.policies.expect("reloaded policies")[0].resource,
+            "read"
+        );
     }
 
     #[test]
