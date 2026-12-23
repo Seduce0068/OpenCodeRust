@@ -1062,6 +1062,41 @@ impl McpClient {
         Ok(result)
     }
 
+    /// List resources exposed by this server. `cursor` continues a previous
+    /// page; the response's `nextCursor` is the value to pass next.
+    pub async fn list_resources(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<ListResourcesResult, McpClientError> {
+        let params = ListResourcesParams {
+            cursor: cursor.map(str::to_string),
+        };
+        let params_value = serde_json::to_value(params)
+            .map_err(|e| McpClientError::ProtocolError(e.to_string()))?;
+
+        let response = self
+            .send_request_with_progress_timeout(
+                "resources/list",
+                Some(params_value),
+                self.catalog_timeout_ms,
+            )
+            .await?;
+        let result: ListResourcesResult = response
+            .result
+            .ok_or_else(|| {
+                McpClientError::ProtocolError("No result in resources/list response".into())
+            })
+            .and_then(|r| {
+                serde_json::from_value(r).map_err(|e| {
+                    McpClientError::ProtocolError(format!(
+                        "Failed to parse resources/list result: {e}"
+                    ))
+                })
+            })?;
+
+        Ok(result)
+    }
+
     pub async fn close(&self) -> Result<(), McpClientError> {
         // Set the sticky flag FIRST, then notify_one() (which stores a permit
         // even if no waiter is registered yet). SeqCst + idempotent store makes
@@ -2501,6 +2536,57 @@ mod tests {
             .await
             .expect_err("read_resource must time out");
         assert!(matches!(error, McpClientError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn list_resources_uses_catalog_timeout() {
+        let tool_registry = Arc::new(McpToolRegistry::new());
+        let client =
+            McpClient::new("test-server".to_string(), tool_registry).with_timeouts(McpTimeouts {
+                startup_ms: 200,
+                catalog_ms: 20,
+                execution_ms: 200,
+            });
+        {
+            let mut guard = client.transport.lock().await;
+            *guard = Some(Arc::new(HangingTransport));
+        }
+
+        let error = client
+            .list_resources(None)
+            .await
+            .expect_err("list_resources must time out");
+        assert!(matches!(error, McpClientError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn list_resources_parses_resources_and_next_cursor() {
+        let tool_registry = Arc::new(McpToolRegistry::new());
+        let client = McpClient::new("test-server".to_string(), tool_registry);
+        let response = JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: 1,
+            result: Some(serde_json::json!({
+                "resources": [{ "uri": "file:///a", "name": "a" }],
+                "nextCursor": "n2"
+            })),
+            error: None,
+        };
+        {
+            let mut guard = client.transport.lock().await;
+            *guard = Some(Arc::new(MockTransport::new(vec![(
+                Duration::from_millis(0),
+                Some(JsonRpcMessage::Response(response)),
+            )])));
+        }
+
+        let result = client
+            .list_resources(Some("c1"))
+            .await
+            .expect("list_resources succeeds");
+        assert_eq!(result.resources.len(), 1);
+        assert_eq!(result.resources[0].name, "a");
+        assert_eq!(result.next_cursor.as_deref(), Some("n2"));
     }
 
     /// Transport with no id routing: `receive()` returns a response for the

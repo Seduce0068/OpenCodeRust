@@ -187,6 +187,34 @@ pub struct ReadResourceParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListResourcesParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Resource {
+    pub uri: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListResourcesResult {
+    #[serde(default)]
+    pub resources: Vec<Resource>,
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadResourceResult {
     #[serde(default)]
     pub contents: Vec<ResourceContent>,
@@ -443,6 +471,37 @@ mod tests {
         let result: ReadResourceResult =
             serde_json::from_str("{}").expect("deserialize empty result");
         assert!(result.contents.is_empty());
+    }
+
+    #[test]
+    fn list_resources_round_trips_cursor_and_metadata() {
+        let params = serde_json::to_value(ListResourcesParams {
+            cursor: Some("c1".into()),
+        })
+        .expect("serialize params");
+        assert_eq!(params, json!({ "cursor": "c1" }));
+        assert_eq!(
+            serde_json::to_value(ListResourcesParams { cursor: None }).expect("serialize params"),
+            json!({})
+        );
+
+        let result: ListResourcesResult = serde_json::from_str(
+            r#"{
+                "resources": [{
+                    "uri": "file:///a.txt",
+                    "name": "a",
+                    "mimeType": "text/plain",
+                    "size": 3
+                }],
+                "nextCursor": "c2"
+            }"#,
+        )
+        .expect("deserialize result");
+        assert_eq!(result.resources.len(), 1);
+        assert_eq!(result.resources[0].uri, "file:///a.txt");
+        assert_eq!(result.resources[0].mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(result.resources[0].size, Some(3));
+        assert_eq!(result.next_cursor.as_deref(), Some("c2"));
     }
 
     // MCP 仕様の wire format は camelCase。snake_case で送出すると
