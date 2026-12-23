@@ -2048,11 +2048,52 @@ pub enum PermissionAction {
 ///
 /// `action` is kept as a string: upstream currently defines a closed literal
 /// set, but preserving an unknown future action is safer than failing startup.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PolicyStatement {
     pub action: String,
     pub resource: String,
     pub effect: PolicyEffect,
+}
+
+/// Wire form used only by the custom `Deserialize` below.
+#[derive(Deserialize)]
+struct RawPolicyStatement {
+    action: String,
+    resource: String,
+    effect: PolicyEffect,
+}
+
+impl PolicyStatement {
+    /// Upstream's legacy `integration.use` form encoded mcp/skill/plugin as a
+    /// resource prefix. Only that action is rewritten; bare resources and
+    /// unknown prefixes keep their action.
+    fn normalize_legacy(action: String, resource: String) -> (String, String) {
+        if action != "integration.use" {
+            return (action, resource);
+        }
+        let Some((prefix, rest)) = resource.split_once(':') else {
+            return (action, resource);
+        };
+        let action = match prefix {
+            "mcp" => "mcp.use",
+            "skill" => "skill.use",
+            "plugin" => "plugin.use",
+            _ => return (action, resource),
+        };
+        (action.to_string(), rest.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for PolicyStatement {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawPolicyStatement::deserialize(deserializer)?;
+        let (action, resource) = Self::normalize_legacy(raw.action, raw.resource);
+        Ok(Self {
+            action,
+            resource,
+            effect: raw.effect,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4631,6 +4672,38 @@ mod tests {
             reloaded.policies.expect("reloaded policies")[0].resource,
             "read"
         );
+    }
+
+    #[test]
+    fn policies_normalize_legacy_integration_resource_prefixes() {
+        let config: Config = serde_json::from_str(
+            r#"{"policies":[
+                {"action":"integration.use","resource":"mcp:server-a","effect":"allow"},
+                {"action":"integration.use","resource":"skill:review","effect":"deny"},
+                {"action":"integration.use","resource":"plugin:fmt","effect":"allow"},
+                {"action":"integration.use","resource":"*","effect":"allow"},
+                {"action":"integration.use","resource":"github:acct","effect":"deny"},
+                {"action":"tool.use","resource":"mcp:server-a","effect":"deny"}
+            ]}"#,
+        )
+        .unwrap();
+        let policies = config.policies.as_ref().expect("policies");
+        assert_eq!(policies[0].action, "mcp.use");
+        assert_eq!(policies[0].resource, "server-a");
+        assert_eq!(policies[1].action, "skill.use");
+        assert_eq!(policies[2].action, "plugin.use");
+        // Bare resource / unknown prefix / other action keep the legacy action.
+        assert_eq!(policies[3].action, "integration.use");
+        assert_eq!(policies[3].resource, "*");
+        assert_eq!(policies[4].action, "integration.use");
+        assert_eq!(policies[4].resource, "github:acct");
+        assert_eq!(policies[5].action, "tool.use");
+        assert_eq!(policies[5].resource, "mcp:server-a");
+
+        // Serialization writes the normalized form, not the legacy prefix.
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert_eq!(serialized["policies"][0]["action"], "mcp.use");
+        assert_eq!(serialized["policies"][0]["resource"], "server-a");
     }
 
     #[test]
