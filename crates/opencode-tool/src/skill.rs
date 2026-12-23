@@ -404,7 +404,15 @@ impl Default for SkillTool {
 
 pub fn list_available_skills() -> Vec<(String, String)> {
     let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    discover_skills(&base)
+    list_available_skills_from(&base)
+}
+
+/// Discover skills under an explicit base directory.
+///
+/// Callers that already know the project root should use this instead of the
+/// process-wide current directory.
+pub fn list_available_skills_from(base: &Path) -> Vec<(String, String)> {
+    discover_skills(base)
         .into_iter()
         .map(|s| (s.name, s.description))
         .collect()
