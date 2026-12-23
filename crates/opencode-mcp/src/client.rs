@@ -211,6 +211,10 @@ pub struct McpClient {
     oauth_manager: RwLock<Option<Arc<McpOAuthManager>>>,
     /// Set to true when a `notifications/tools/list_changed` is received.
     tools_changed: std::sync::atomic::AtomicBool,
+    /// Cached `resources/list` pages, refreshed after a list-changed signal.
+    resources: RwLock<Vec<Resource>>,
+    resources_loaded: AtomicBool,
+    resources_changed: AtomicBool,
     /// Signaled by `close()` before it tears down the transport. Every in-flight
     /// `receive()` wait selects on this notification so shutdown can wake it
     /// instead of deadlocking on transport-internal locks (SIG-01).
@@ -240,6 +244,9 @@ impl McpClient {
             status: RwLock::new(McpStatus::Disabled),
             oauth_manager: RwLock::new(None),
             tools_changed: std::sync::atomic::AtomicBool::new(false),
+            resources: RwLock::new(Vec::new()),
+            resources_loaded: AtomicBool::new(false),
+            resources_changed: AtomicBool::new(false),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
         }
@@ -914,10 +921,11 @@ impl McpClient {
                 self.tools_changed.store(true, Ordering::SeqCst);
             }
             "notifications/resources/list_changed" => {
-                tracing::debug!(
+                tracing::info!(
                     server = %self.server_name,
-                    "MCP server resources changed (not yet handled)"
+                    "MCP server resources changed, flagging for reload"
                 );
+                self.resources_changed.store(true, Ordering::SeqCst);
             }
             "notifications/prompts/list_changed" => {
                 tracing::debug!(
@@ -1095,6 +1103,50 @@ impl McpClient {
             })?;
 
         Ok(result)
+    }
+
+    async fn load_resources(&self) -> Result<(), McpClientError> {
+        let mut resources = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: Vec<String> = Vec::new();
+        loop {
+            let page = self.list_resources(cursor.as_deref()).await?;
+            resources.extend(page.resources);
+            match page.next_cursor.filter(|next| !next.is_empty()) {
+                Some(next) if !seen_cursors.contains(&next) => {
+                    seen_cursors.push(next.clone());
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        *self.resources.write().await = resources;
+        self.resources_loaded.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Load the resource list on first use, and reload it after the server
+    /// sends `notifications/resources/list_changed`.
+    pub async fn refresh_resources_if_needed(&self) -> Result<(), McpClientError> {
+        let needs_refresh = !self.resources_loaded.load(Ordering::SeqCst)
+            || self.resources_changed.swap(false, Ordering::SeqCst);
+        if !needs_refresh {
+            return Ok(());
+        }
+        if let Err(error) = self.load_resources().await {
+            // Keep the dirty flag so a later call retries instead of serving a
+            // stale cache as if it were fresh.
+            self.resources_changed.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Resources exposed by this server, loaded lazily and refreshed after a
+    /// list-changed notification.
+    pub async fn resources(&self) -> Result<Vec<Resource>, McpClientError> {
+        self.refresh_resources_if_needed().await?;
+        Ok(self.resources.read().await.clone())
     }
 
     pub async fn close(&self) -> Result<(), McpClientError> {
@@ -2587,6 +2639,133 @@ mod tests {
         assert_eq!(result.resources.len(), 1);
         assert_eq!(result.resources[0].name, "a");
         assert_eq!(result.next_cursor.as_deref(), Some("n2"));
+    }
+
+    struct ResourceTransport {
+        sent: Mutex<Vec<(String, serde_json::Value)>>,
+        responses: Mutex<VecDeque<JsonRpcMessage>>,
+    }
+
+    impl ResourceTransport {
+        fn new(responses: Vec<JsonRpcMessage>) -> Self {
+            Self {
+                sent: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl McpTransport for ResourceTransport {
+        async fn send(&self, request: &JsonRpcRequest) -> Result<(), McpClientError> {
+            self.sent.lock().await.push((
+                request.method.clone(),
+                request.params.clone().unwrap_or(serde_json::Value::Null),
+            ));
+            Ok(())
+        }
+
+        async fn send_notification(
+            &self,
+            _notification: &JsonRpcNotification,
+        ) -> Result<(), McpClientError> {
+            Ok(())
+        }
+
+        async fn receive(&self) -> Result<Option<JsonRpcMessage>, McpClientError> {
+            Ok(self.responses.lock().await.pop_front())
+        }
+
+        async fn close(&self) -> Result<(), McpClientError> {
+            Ok(())
+        }
+    }
+
+    fn resource_response(
+        id: u64,
+        resources: serde_json::Value,
+        next: Option<&str>,
+    ) -> JsonRpcMessage {
+        let mut result = serde_json::json!({ "resources": resources });
+        if let Some(next) = next {
+            result["nextCursor"] = serde_json::json!(next);
+        }
+        JsonRpcMessage::Response(JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(result),
+            error: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn resources_cache_paginates_and_reuses_the_cache() {
+        let tool_registry = Arc::new(McpToolRegistry::new());
+        let client = McpClient::new("test-server".to_string(), tool_registry);
+        let transport = Arc::new(ResourceTransport::new(vec![
+            resource_response(
+                1,
+                serde_json::json!([{ "uri": "file:///a", "name": "a" }]),
+                Some("c2"),
+            ),
+            resource_response(
+                2,
+                serde_json::json!([{ "uri": "file:///b", "name": "b" }]),
+                None,
+            ),
+        ]));
+        {
+            let mut guard = client.transport.lock().await;
+            *guard = Some(transport.clone());
+        }
+
+        let first = client.resources().await.expect("load resources");
+        assert_eq!(
+            first
+                .iter()
+                .map(|resource| resource.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(client.resources().await.expect("cached resources").len(), 2);
+
+        let sent = transport.sent.lock().await;
+        assert_eq!(sent.len(), 2, "second call must be served from cache");
+        assert_eq!(sent[0].0, "resources/list");
+        assert_eq!(sent[1].1, serde_json::json!({ "cursor": "c2" }));
+    }
+
+    #[tokio::test]
+    async fn resources_list_changed_invalidates_the_cache() {
+        let tool_registry = Arc::new(McpToolRegistry::new());
+        let client = McpClient::new("test-server".to_string(), tool_registry);
+        let transport = Arc::new(ResourceTransport::new(vec![
+            resource_response(
+                1,
+                serde_json::json!([{ "uri": "file:///a", "name": "a" }]),
+                None,
+            ),
+            resource_response(
+                2,
+                serde_json::json!([{ "uri": "file:///b", "name": "b" }]),
+                None,
+            ),
+        ]));
+        {
+            let mut guard = client.transport.lock().await;
+            *guard = Some(transport.clone());
+        }
+
+        assert_eq!(client.resources().await.expect("first load")[0].name, "a");
+        client
+            .handle_notification(JsonRpcNotification {
+                jsonrpc: "2.0".to_string(),
+                method: "notifications/resources/list_changed".to_string(),
+                params: None,
+            })
+            .await;
+        assert_eq!(client.resources().await.expect("reload")[0].name, "b");
+        assert_eq!(transport.sent.lock().await.len(), 2);
     }
 
     /// Transport with no id routing: `receive()` returns a response for the
