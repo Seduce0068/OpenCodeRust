@@ -172,6 +172,10 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watcher: Option<WatcherConfig>,
 
+    /// Defaults for local worktree creation (upstream `Config.Info.worktree`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeConfig>,
+
     // An explicit `plugin: []` is a clear directive, not "nothing to write":
     // omitting it would let a later load resurrect plugins from other layers.
     #[serde(
@@ -333,6 +337,7 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "command",
         "skills",
         "watcher",
+        "worktree",
         "plugin",
         "snapshots",
         "snapshot",
@@ -690,6 +695,14 @@ static NESTED_SCHEMAS: &[(&str, NestedKeySchema)] = &[
         },
     ),
     (
+        "worktree",
+        NestedKeySchema {
+            known: &["directory"],
+            children: &[],
+            unknown_child: None,
+        },
+    ),
+    (
         "tool_output",
         NestedKeySchema {
             known: &["max_lines", "max_bytes"],
@@ -779,6 +792,7 @@ pub(crate) fn nested_root_child(key: &str) -> Option<NestedValueSchema> {
         "enterprise" => NestedValueSchema::Struct("enterprise"),
         "skills" => NestedValueSchema::Struct("skills"),
         "watcher" => NestedValueSchema::Struct("watcher"),
+        "worktree" => NestedValueSchema::Struct("worktree"),
         "tool_output" => NestedValueSchema::Struct("tool_output"),
         "warming" => NestedValueSchema::Struct("warming"),
         "media" => NestedValueSchema::Struct("media"),
@@ -1084,6 +1098,15 @@ pub struct WatcherConfig {
         skip_serializing_if = "ExplicitStringList::should_skip_serializing"
     )]
     pub ignore: ExplicitStringList,
+}
+
+/// Defaults for local worktree creation (upstream `Config.Worktree.Info`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorktreeConfig {
+    /// Parent directory for new worktrees. Relative paths resolve against the
+    /// project's primary checkout.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub directory: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2584,6 +2607,14 @@ impl DeepMerge for WatcherConfig {
     }
 }
 
+impl DeepMerge for WorktreeConfig {
+    fn deep_merge(&mut self, other: Self) {
+        if !other.directory.trim().is_empty() {
+            self.directory = other.directory;
+        }
+    }
+}
+
 impl DeepMerge for AgentConfig {
     fn deep_merge(&mut self, other: Self) {
         merge_option_replace(&mut self.name, other.name);
@@ -2895,6 +2926,7 @@ impl Config {
         merge_option_map_deep_values(&mut self.command, other.command);
         merge_option_deep(&mut self.skills, other.skills);
         merge_option_deep(&mut self.watcher, other.watcher);
+        merge_option_deep(&mut self.worktree, other.worktree);
         merge_option_replace(&mut self.snapshots, other.snapshots);
         merge_option_replace(&mut self.share, other.share);
         merge_option_replace(&mut self.autoshare, other.autoshare);
@@ -4515,12 +4547,48 @@ mod tests {
         assert!(config.command.is_none());
         assert!(config.plugin.is_empty());
         assert!(config.autoupdate.is_none());
+        assert_eq!(
+            config
+                .worktree
+                .as_ref()
+                .map(|worktree| worktree.directory.as_str()),
+            Some("../worktrees")
+        );
 
         let known = known_config_keys();
         assert!(known.contains(&"timezone"));
-        for key in ["policies", "worktree", "update", "commands", "plugins"] {
+        assert!(known.contains(&"worktree"));
+        for key in ["policies", "update", "commands", "plugins"] {
             assert!(!known.contains(&key), "{key} must stay unmapped");
         }
+    }
+
+    #[test]
+    fn worktree_directory_merges_and_round_trips() {
+        let mut base: Config =
+            serde_json::from_str(r#"{"worktree":{"directory":"../wt-a"}}"#).unwrap();
+        let overlay: Config =
+            serde_json::from_str(r#"{"worktree":{"directory":"../wt-b"}}"#).unwrap();
+        base.merge(overlay);
+        assert_eq!(
+            base.worktree
+                .as_ref()
+                .map(|worktree| worktree.directory.as_str()),
+            Some("../wt-b")
+        );
+
+        // An empty directory from a higher layer must not erase a valid value.
+        let empty: Config = serde_json::from_str(r#"{"worktree":{"directory":""}}"#).unwrap();
+        base.merge(empty);
+        assert_eq!(
+            base.worktree
+                .as_ref()
+                .map(|worktree| worktree.directory.as_str()),
+            Some("../wt-b")
+        );
+
+        let serialized = serde_json::to_value(&base).unwrap();
+        assert_eq!(serialized["worktree"]["directory"], "../wt-b");
     }
 
     /// Regression: `timezone` and `agents` used to be absent from `Config::merge`,
