@@ -963,6 +963,17 @@ impl McpOAuthManager {
         Ok(())
     }
 
+    /// Drop one in-flight flow from memory and disk.
+    ///
+    /// Stored tokens and other concurrent flows are left untouched. This is
+    /// for terminal failures, where the high-level pending guard is about to
+    /// be released and the verifier/state would otherwise be orphaned.
+    pub async fn discard_pending_flow(&self, state: &str) -> Result<(), OAuthError> {
+        auth::try_remove(&self.flow_disk_key(state)).await?;
+        self.pending.write().await.remove(state);
+        Ok(())
+    }
+
     /// Whether tokens exist on disk for this server + URL combination.
     ///
     /// Fail-loud variant: a corrupt or unreadable store is reported as
@@ -1658,6 +1669,37 @@ mod tests {
         assert!(!state.is_empty());
         assert_eq!(stored_state.as_deref(), Some(state.as_str()));
         assert_eq!(stored_verifier.as_deref(), Some(verifier.as_str()));
+    }
+
+    #[tokio::test]
+    async fn discard_pending_flow_removes_memory_and_disk_state() {
+        let store = TestAuthFile::new("discard-flow", false);
+        let manager = manager_with(dummy_config());
+
+        with_isolated_store(&store, || {
+            let manager = &manager;
+            async move {
+                let url = manager.start_auth().await?;
+                let state = url::Url::parse(&url)
+                    .expect("authorization URL must parse")
+                    .query_pairs()
+                    .find(|(key, _)| key.as_ref() == "state")
+                    .map(|(_, value)| value.into_owned())
+                    .expect("authorization URL must carry a state");
+                let flow_key = manager.flow_disk_key(&state);
+
+                assert!(manager.pending.read().await.contains_key(&state));
+                assert!(auth::try_get(&flow_key).await?.is_some());
+
+                manager.discard_pending_flow(&state).await?;
+
+                assert!(manager.pending.read().await.get(&state).is_none());
+                assert!(auth::try_get(&flow_key).await?.is_none());
+                Ok::<_, OAuthError>(())
+            }
+        })
+        .await
+        .expect("discarding one flow must succeed");
     }
 
     /// RES-04 regression: a flow older than `FLOW_TTL` is reclaimed from both
