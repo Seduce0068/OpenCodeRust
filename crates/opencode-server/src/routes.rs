@@ -249,6 +249,7 @@ fn api_routes() -> Router<Arc<ServerState>> {
         .route("/event", get(event_stream))
         .route("/path", get(get_paths))
         .route("/vcs", get(get_vcs_info))
+        .route("/vcs/branch", get(list_vcs_branches))
         .route("/command", get(list_commands))
         .route("/agent", get(list_agents))
         .route("/skill", get(list_skills))
@@ -7783,6 +7784,45 @@ async fn get_vcs_info(QueryParams(query): QueryParams<PathQuery>) -> Json<VcsInf
     Json(vcs_info_at(&dir).await)
 }
 
+/// Parse `for-each-ref` output formatted as `<short-ref>\t<symref>`.
+///
+/// Symbolic refs (such as `origin/HEAD`) are skipped, and the result is
+/// sorted and deduplicated.
+fn parse_branch_refs(output: &str) -> Vec<String> {
+    let mut branches: Vec<String> = output
+        .lines()
+        // `git_stdout` trims the whole output, so the final line may have lost
+        // its trailing tab. A line without a tab still has an empty symref.
+        .map(|line| line.split_once('\t').unwrap_or((line, "")))
+        .filter(|(_, symref)| symref.trim().is_empty())
+        .map(|(name, _)| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    branches.sort();
+    branches.dedup();
+    branches
+}
+
+async fn list_vcs_branches(QueryParams(query): QueryParams<PathQuery>) -> Json<Vec<String>> {
+    let dir = query
+        .directory
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
+    let branches = git_stdout(
+        &dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)\t%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .await
+    .map(|output| parse_branch_refs(&output))
+    .unwrap_or_default();
+    Json(branches)
+}
+
 #[derive(Debug, Serialize)]
 pub struct CommandInfo {
     pub name: String,
@@ -10502,6 +10542,63 @@ mod experimental_and_revert_route_tests {
         assert!(info.provider.is_none());
         assert!(info.branch.current.is_none());
         assert!(info.branch.default.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_branch_refs_skips_symbolic_refs_and_sorts() {
+        let output = concat!(
+            "feature\t\n",
+            "master\t\n",
+            "origin/HEAD\trefs/remotes/origin/master\n",
+            "origin/master\t\n",
+            "origin/feature\t\n",
+            "trimmed-last-line",
+        );
+        assert_eq!(
+            parse_branch_refs(output),
+            vec![
+                "feature",
+                "master",
+                "origin/feature",
+                "origin/master",
+                "trimmed-last-line"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_vcs_branches_returns_sorted_local_branches() {
+        let dir = std::env::temp_dir().join(format!("ocr-vcs-branch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success());
+        };
+        run(&["init", "-b", "main"]);
+        run(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ]);
+        run(&["branch", "feature"]);
+
+        let Json(branches) = list_vcs_branches(QueryParams(PathQuery {
+            directory: Some(dir.to_string_lossy().to_string()),
+        }))
+        .await;
+        assert_eq!(branches, vec!["feature", "main"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
