@@ -39,11 +39,13 @@ status: current
   - 2026-11-28 対応済み: `BIN_NAME` 定数を導入し、認証・upgrade・MCP 案内を
     `opencoderust` へ統一。旧コマンドが残らないソース走査テストを追加。
   - 検証: `cargo test -p opencode-cli`（124 passed, exit 0）
-- [ ] **`Config.keybinds` が TUI へ配線されず再割当できない**
+- [x] **`Config.keybinds` が TUI へ配線されず再割当できない**
   — `keybind.rs:147, 156` / `app_context.rs:145` / `schema.rs:151`
   / R5-UX / high / confirmed
   - `KeybindRegistry::new()` がデフォルト固定で config を読まない。
     Ctrl+S 等を占有する端末や代替キーが必要な利用者が詰まる。
+  - 2026-12-24 確認済み: `run_tui()` → `App::new_with_config` →
+    `AppContext::apply_ui_config` → `KeybindRegistry::apply_config` で配線済み（PR #21）。
 
 ### 優先度: 中（swarm review+discovery 2026-11-28）
 
@@ -119,10 +121,12 @@ status: current
   — `ci.yml:30` / `README.md:351` / R1-CF + R4-CI / likely
   - フルコミット SHA 固定＋Renovate 更新運用へ切り替えるか、タグ追従を
     ADR に明示する（同一根拠の二重指摘を統合）。
-- [ ] **Help ダイアログが固定 74x22 で小さい端末で末尾が切れる**
+- [x] **Help ダイアログが固定 74x22 で小さい端末で末尾が切れる**
   — `components/dialogs/help.rs:49-73` / R5-UX / confirmed
   - スクロール状態が無く 80x24 前提。動的高さまたは PgUp/PgDn と
     80x20 の回帰テストを追加する。
+  - 2026-12-24 確認済み: `scroll_offset` / `max_scroll` と PgUp/PgDn を実装し、
+    80x20 を含む回帰テストを追加済み。
 - [x] **USER_GUIDE と CLI リファレンスが現行フラグ/検証手順と乖離**
   — `USER_GUIDE.md:81, 275-284` / `docs/opencode-cli.md:26, 54-89` / R5-VU / confirmed
   - 2026-11-28 対応済み: `config --check` と警告継続挙動を追加、オプション
@@ -134,10 +138,12 @@ status: current
 - [ ] **stats の cost persistence 未実装（常に Cost unavailable）**
   — `cli/main.rs:4345, 8984` / `README.md:108` / R1-AR / confirmed
   - 実コスト永続化を実装するか README / CLI about を tokens-only に修正する。
-- [ ] **`formatter: true` が untagged で Disabled(true) に解釈される**
+- [x] **`formatter: true` が untagged で Disabled(true) に解釈される**
   — `opencode.jsonc:150` / `schema.rs:1734-1737` / R1-CF / likely
   - 有効化のつもりが無効化になる。bool を Enabled(空 map) へ変換するか
     `{ disabled: bool }` 形式へ統一し `config --check` で警告する。
+  - 2026-12-24 確認済み: カスタム `Deserialize` が `true` を `Enabled(空 map)` へ
+    変換し、`false` のみ無効化として扱う（回帰テストあり）。
 - [ ] **PTY 生成 API がクライアント指定 env を無検証で注入する**
   — `routes.rs:6154-6167` / `pty.rs:169-172` / R3-AU / likely
   - `LD_PRELOAD` / `PATH` 等の上書きを許す。env allowlist と command 承認を検討。
@@ -150,10 +156,12 @@ status: current
   - TokenUsage の unchecked 加算、cleanup 日時アンダーフロー、負タイムスタンプの
     u64 ラップ、(speculative) `replace_for_session` の検証がトランザクション外。
     各々 saturating/checked と同一トランザクション化、境界テストを追加する。
-- [ ] **表示の旧ブランド `--version` 不在と Toast 色_only 表現**
+- [x] **表示の旧ブランド `--version` 不在と Toast 色_only 表現**
   — `cli/main.rs:1205, 1207` / `components/toast.rs:29-123` / R5-UX / confirmed
   - `OpenCode` 表記を `OpenCodeRust` へ統一し `#[command(version)]` を検討。
     Toast は重要度をテキスト接頭辞でも示し、自動消去を緩和する。
+  - 2026-12-24 対応済み: CLI は `#[command(version)]` と `OpenCodeRust` 表記（PR #48）、
+    Toast は Success/Warning/Error のテキスト接頭辞（PR #47）。
 - [ ] **security-audit runbook の残作業が現行 audit 設定と矛盾**
   — `security-audit.md:157-159` / `.cargo/audit.toml` / R4-DR / confirmed
   - ignore=[] の現状へ更新し、過去判断は日付付き triage 記録として残す。
@@ -393,10 +401,10 @@ status: current
     `transform_messages` の一括配線は unsupported_parts/normalize/remap の適用で
     wire 回帰リスクあり。完全対応は 4-6 ファイル・60-150 行超（speculative）で
     別タスク。現状は `apply_caching` のみが本番使用。
-- [ ] **[P-05]** MCP protocol Auto の probe（実挙動は明記済み）
-  - doc と MAPPING.md を実挙動へ修正済み: Auto は Legacy と同じ `"2025-11-25"`
-    を送り、probe/fallback は未実装、新 revision は明示指定が必要。回帰テスト追加済み。
-    未対応は probe 実装（opencode-mcp の initialize に retry ロジック追加、外部通信を伴う）
+- [x] **[P-05]** MCP protocol Auto の probe
+  - 2026-12-24 確認済み: `initialize` が Auto のとき `2026-07-28` を試し、
+    protocol version 拒否時のみ `2025-11-25` へフォールバックする
+    (`opencode-mcp/src/client.rs`、PR #23、回帰テスト #24)。
 - [ ] **[P-06]** upstream 新規設定キー（timezone 対応、他は明記済み）
   - `timezone` は型が確定（`Option<String>`）し追加済み、回帰テストあり。
     `policies` / `worktree` は構造判明だが runtime 配線が scope 外、`update` / `commands` /
