@@ -170,6 +170,7 @@ fn tolerates_newer_schema_keys() {
     let config = loader.load_all(&dir).unwrap();
 
     assert_eq!(config.model.as_deref(), Some("deepai/deepseek-v4.1-flash"));
+    assert_eq!(config.snapshots, Some(true));
     // `permissions` is input-only and is folded into the runtime `permission`
     // map by apply_post_load_transforms; it must no longer remain as a second
     // source of truth.

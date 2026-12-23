@@ -180,8 +180,10 @@ pub struct Config {
     )]
     pub plugin: ExplicitStringList,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<bool>,
+    // Upstream's native key is `snapshots`; `snapshot` is the legacy alias
+    // accepted by its config normalizer.
+    #[serde(alias = "snapshot", skip_serializing_if = "Option::is_none")]
+    pub snapshots: Option<bool>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share: Option<ShareMode>,
@@ -332,6 +334,7 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "skills",
         "watcher",
         "plugin",
+        "snapshots",
         "snapshot",
         "share",
         "autoshare",
@@ -2892,7 +2895,7 @@ impl Config {
         merge_option_map_deep_values(&mut self.command, other.command);
         merge_option_deep(&mut self.skills, other.skills);
         merge_option_deep(&mut self.watcher, other.watcher);
-        merge_option_replace(&mut self.snapshot, other.snapshot);
+        merge_option_replace(&mut self.snapshots, other.snapshots);
         merge_option_replace(&mut self.share, other.share);
         merge_option_replace(&mut self.autoshare, other.autoshare);
         merge_option_replace(&mut self.autoupdate, other.autoupdate);
@@ -4997,5 +5000,22 @@ mod tests {
             reloaded.formatter,
             Some(FormatterConfig::Enabled(_))
         ));
+    }
+
+    /// Upstream's native key is `snapshots`; `snapshot` remains a legacy alias.
+    #[test]
+    fn snapshots_accepts_native_and_legacy_keys_and_serializes_native() {
+        let native: Config = serde_json::from_str(r#"{"snapshots":false}"#).unwrap();
+        assert_eq!(native.snapshots, Some(false));
+
+        let mut legacy: Config = serde_json::from_str(r#"{"snapshot":true}"#).unwrap();
+        assert_eq!(legacy.snapshots, Some(true));
+
+        let serialized = serde_json::to_value(&native).unwrap();
+        assert_eq!(serialized.get("snapshots"), Some(&serde_json::json!(false)));
+        assert!(serialized.get("snapshot").is_none());
+
+        legacy.merge(native);
+        assert_eq!(legacy.snapshots, Some(false));
     }
 }
