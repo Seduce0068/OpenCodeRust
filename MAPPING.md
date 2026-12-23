@@ -10,7 +10,7 @@ tags:
 verified:
   by: dsh
   at: "2026-11-19T07:33:31+09:00"
-updated: "2026-12-22T15:48:00+09:00"
+updated: "2026-12-24T01:13:28+09:00"
 ---
 
 ## 文書の位置付け
@@ -116,10 +116,10 @@ SSE transport、OAuth の token exchange、MCP オプションの `codemode` /
 `pool` は未実装。`protocol` は parse され、`revision()` の返す値が
 `initialize` の `protocolVersion` として MCP クライアントへ渡る
 (`opencode-server/src/routes.rs` → `opencode-mcp` の `with_protocol_version`)。
-ただし `McpProtocol::Auto` の probe/fallback (2026-07-28 を試して
-legacy へ戻す挙動) は未実装で、`revision()` は `Legacy` と同じ
-`"2025-11-25"` を返す。新 revision を使うには `"2026-07-28"` を
-明示指定する必要がある。クライアントは `initialize` 応答の
+`McpProtocol::Auto` は `"2026-07-28"` で `initialize` を試し、サーバーが
+protocol version の拒否を返した場合に `"2025-11-25"` へフォールバックする
+(`opencode-mcp/src/client.rs`、PR #23。回帰テストは PR #24)。
+明示指定時はその revision のみを使う。クライアントは `initialize` 応答の
 `protocolVersion` を参照せず、再 negotiation も行わない。
 `notifications/tools/list_changed` を受信すると tools を再ロードし
 `mcp.tools.changed` を発行する。`notifications/resources/list_changed` と
@@ -191,11 +191,12 @@ serde による parse、`known_config_keys()` での既知キー扱い、`DeepMe
 runtime 消費箇所は schema.rs 外に 0 件である (grep による事実確認)。
 設定ファイルに記述しても起動は失敗しないが、挙動には反映されない。
 
-- `keybinds` (`KeybindsConfig`) — TUI の `KeybindRegistry::new()`
-  (`opencode-tui/src/context/keybind.rs:148`) が `register_defaults()`
-  でキーをハードコードし、`AppContext::new()`
-  (`opencode-tui/src/context/app_context.rs:132`) も引数なしで生成する。
-  `Config.keybinds` を渡す経路はない。
+例外: `keybinds` は 2026-12-24 時点で TUI 配線済み。`run_tui()`
+(`opencode-tui/src/lib.rs`) が cwd の設定を読み、`App::new_with_config`
+→ `AppContext::new_with_config` → `apply_ui_config`
+(`opencode-tui/src/context/app_context.rs`) → `KeybindRegistry::apply_config`
+へ反映する (PR #21)。そのため以下の未配線リストからは除外する。
+
 - `snapshot` (`Option<bool>`) — schema.rs 外の参照 0 件。
 - `autoupdate` (`AutoUpdateMode`) — schema.rs 外の参照 0 件。
 - `enterprise` (`EnterpriseConfig`) — schema.rs 外の参照 0 件。
@@ -357,7 +358,7 @@ M-38 で AbortHandle 保持が見送り済みである点も変更リスクの�
 | `warming` | P-06 時点で既存・表未記載 | `ConfigWarming.Warming?` | 直近アクティブセッションの warm 維持 (既定 `false`) |
 
 上記 6 キーの Rust `Config` スキーマ受理（`known_config_keys` / `NESTED_SCHEMAS` / `Config::merge` 配線）は完了済み（PR #25〜#31: `automations` #25、`tool_output` #26/#27、`warming` #28、`media` #29、`references` #30、`identities` #31、`ConfigLoader` のレイヤーマージ・round-trip 回帰テスト #36）。`tool_output` はサーバー実行経路（`opencode-server` → `SessionPrompt` → `ToolContext` → `ReadTool` / `BashTool`）への runtime 配線まで完了済み（PR #33〜#35, #37）。`media` は `media.image.max_base64_bytes` のみ `WebFetchTool` の画像 data URL 展開へ配線済みで、`auto_resize` / `max_width` / `max_height` と `ReadTool` 側の適用は未実施。残り 4 キー（`automations` / `warming` / `references` / `identities`）の runtime 動作の配線は未実施。
-なお `Config.keybinds` の TUI 配線は PR #21 (`feat/wire-config-keybinds`) で対応中。
+なお `Config.keybinds` の TUI 配線は PR #21 (`feat/wire-config-keybinds`) で完了済み。
 
 ## 更新手順
 
