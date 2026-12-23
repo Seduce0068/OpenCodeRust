@@ -34,6 +34,18 @@ pub enum ToastVariant {
     Error,
 }
 
+impl ToastVariant {
+    /// Text marker so severity is not conveyed by color alone.
+    fn text_prefix(self) -> &'static str {
+        match self {
+            ToastVariant::Info => "",
+            ToastVariant::Success => "Success: ",
+            ToastVariant::Warning => "Warning: ",
+            ToastVariant::Error => "Error: ",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToastPhase {
     Entering,
@@ -106,18 +118,25 @@ impl Toast {
     }
 
     pub fn desired_height(&self, width: u16) -> u16 {
-        let Some(msg) = self.message.as_ref() else {
+        let Some(msg) = self.displayed_message() else {
             return 0;
         };
         if width == 0 {
             return 0;
         }
-        let lines = wrapped_line_count(msg, text_width_for(width));
+        let lines = wrapped_line_count(&msg, text_width_for(width));
         (lines + TOAST_HEIGHT_OVERHEAD).clamp(MIN_TOAST_HEIGHT, MAX_TOAST_HEIGHT)
     }
 
+    /// Message as rendered: colored variants also carry a textual prefix.
+    fn displayed_message(&self) -> Option<String> {
+        self.message
+            .as_ref()
+            .map(|msg| format!("{}{msg}", self.variant.text_prefix()))
+    }
+
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        if let Some(msg) = &self.message {
+        if let Some(msg) = self.displayed_message() {
             let progress = self.animation_progress();
             let fade_alpha = MIN_FADE_ALPHA + (1.0 - MIN_FADE_ALPHA) * progress;
             let border_color = match self.variant {
@@ -135,7 +154,7 @@ impl Toast {
             // than a silent clip performed by the terminal buffer.
             let max_content_lines =
                 usize::from(MAX_TOAST_HEIGHT.saturating_sub(TOAST_HEIGHT_OVERHEAD)).max(1);
-            let shown = fit_message(msg, text_width_for(area.width), max_content_lines);
+            let shown = fit_message(&msg, text_width_for(area.width), max_content_lines);
             let paragraph = Paragraph::new(shown)
                 .style(Style::default().fg(text_color).bg(panel_bg))
                 .block(
@@ -367,5 +386,37 @@ mod tests {
     fn fit_message_keeps_text_within_budget_unchanged() {
         let msg = "あ".repeat(10); // display width 20
         assert_eq!(fit_message(&msg, 20, 4), msg);
+    }
+
+    #[test]
+    fn variant_prefix_distinguishes_severity_without_color() {
+        let mut toast = Toast::new();
+        toast.show(ToastVariant::Error, "boom", 3000);
+        assert_eq!(toast.displayed_message().as_deref(), Some("Error: boom"));
+
+        toast.show(ToastVariant::Warning, "careful", 3000);
+        assert_eq!(
+            toast.displayed_message().as_deref(),
+            Some("Warning: careful")
+        );
+
+        toast.show(ToastVariant::Success, "done", 3000);
+        assert_eq!(toast.displayed_message().as_deref(), Some("Success: done"));
+
+        toast.show(ToastVariant::Info, "note", 3000);
+        assert_eq!(toast.displayed_message().as_deref(), Some("note"));
+    }
+
+    #[test]
+    fn desired_height_accounts_for_variant_prefix() {
+        // text_width_for(28) = 24: the bare message fits one line, while the
+        // "Error: " prefix pushes it to two.
+        let msg = "x".repeat(24);
+        let mut toast = Toast::new();
+        toast.show(ToastVariant::Info, &msg, 3000);
+        assert_eq!(toast.desired_height(28), 3);
+
+        toast.show(ToastVariant::Error, &msg, 3000);
+        assert_eq!(toast.desired_height(28), 4);
     }
 }
