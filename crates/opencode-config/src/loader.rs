@@ -6647,23 +6647,44 @@ mod wellknown_permissions_tests {
 
         let refs = merged.references.as_ref().expect("references");
         assert_eq!(refs.len(), 2);
-        assert!(refs.contains_key("local"));
-        assert!(matches!(
+        assert_eq!(
+            refs.get("local"),
+            Some(&crate::ReferenceEntry::Local(crate::ReferenceLocalConfig {
+                path: "../notes".to_string(),
+                description: None,
+                hidden: Some(true),
+            }))
+        );
+        assert_eq!(
             refs.get("docs"),
-            Some(crate::ReferenceEntry::Git(g))
-                if g.repository == "owner/repo"
-                    && g.branch.as_deref() == Some("main")
-                    && g.description.as_deref() == Some("API docs")
-        ));
+            Some(&crate::ReferenceEntry::Git(crate::ReferenceGitConfig {
+                repository: "owner/repo".to_string(),
+                branch: Some("main".to_string()),
+                description: Some("API docs".to_string()),
+                hidden: None,
+            }))
+        );
 
         let ids = merged.identities.as_ref().expect("identities");
         assert_eq!(ids.len(), 2);
-        assert!(ids.contains_key("cli"));
-        assert!(matches!(
+        assert_eq!(
+            ids.get("cli"),
+            Some(&crate::IdentityConfig::Command(
+                crate::IdentityCommandConfig {
+                    name: "Local Token".to_string(),
+                    command: vec!["tok".to_string(), "print".to_string()],
+                }
+            ))
+        );
+        assert_eq!(
             ids.get("sso"),
-            Some(crate::IdentityConfig::Command(c))
-                if c.name == "Acme CLI" && c.command == vec!["acme-auth".to_string()]
-        ));
+            Some(&crate::IdentityConfig::Command(
+                crate::IdentityCommandConfig {
+                    name: "Acme CLI".to_string(),
+                    command: vec!["acme-auth".to_string()],
+                }
+            ))
+        );
 
         // Round-trip through JSON serialization and a fresh ConfigLoader.
         let json = serde_json::to_string(&merged).expect("serialize merged config");
