@@ -3554,7 +3554,8 @@ fn spawn_prompt_execution(
             opencode_session::SessionStateManager::new(),
         )))
         .with_todo_hooks(todo_update, todo_get)
-        .with_compaction_config(compaction_config);
+        .with_compaction_config(compaction_config)
+        .with_tool_output_config(config.tool_output.clone());
         // CFGAPPLY-04-R4: 純粋ヘルパへ抽出。フィールド値・順序は従来どおり。
         let input = build_prompt_input(PromptInputParts {
             session_id: &session_id,
