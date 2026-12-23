@@ -7708,8 +7708,30 @@ async fn get_vcs_info() -> Response {
     not_implemented("vcs")
 }
 
-async fn list_commands() -> Response {
-    not_implemented("commands")
+#[derive(Debug, Serialize)]
+pub struct CommandInfo {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+async fn list_commands(State(state): State<Arc<ServerState>>) -> Json<Vec<CommandInfo>> {
+    let config = state.config.read().await;
+    let mut commands: Vec<CommandInfo> = config
+        .command
+        .as_ref()
+        .map(|commands| {
+            commands
+                .iter()
+                .map(|(name, command)| CommandInfo {
+                    name: name.clone(),
+                    description: command.description.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    Json(commands)
 }
 
 #[derive(Debug, Serialize)]
@@ -10416,8 +10438,33 @@ mod experimental_and_revert_route_tests {
     }
 
     #[tokio::test]
-    async fn list_commands_returns_501() {
-        assert_not_implemented(list_commands().await, "commands").await;
+    async fn list_commands_returns_configured_commands_sorted() {
+        let state = Arc::new(ServerState::new());
+        {
+            let mut config = state.config.write().await;
+            let mut commands = HashMap::new();
+            commands.insert(
+                "zeta".to_string(),
+                opencode_config::CommandConfig {
+                    description: Some("last".to_string()),
+                    ..Default::default()
+                },
+            );
+            commands.insert(
+                "alpha".to_string(),
+                opencode_config::CommandConfig::default(),
+            );
+            config.command = Some(commands);
+        }
+
+        let Json(commands) = list_commands(State(state)).await;
+        let names: Vec<&str> = commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["alpha", "zeta"]);
+        assert_eq!(commands[0].description, None);
+        assert_eq!(commands[1].description.as_deref(), Some("last"));
     }
 
     #[tokio::test]
