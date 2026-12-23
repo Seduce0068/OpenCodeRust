@@ -1,3 +1,4 @@
+use opencode_config::ToolOutputConfig;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,6 +8,7 @@ use tokio::io::AsyncWriteExt;
 pub const MAX_LINES: usize = 2000;
 pub const MAX_BYTES: usize = 50 * 1024;
 pub const CLEANUP_RETENTION_DAYS: u64 = 7;
+const TRUNCATED_PREFIX: &str = "... [truncated]\n";
 
 /// Largest byte index `<= index` that is a valid UTF-8 character boundary in `s`.
 ///
@@ -19,6 +21,20 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+/// Resolve effective `(max_lines, max_bytes)` thresholds from optional
+/// `Config.tool_output` overrides, falling back to [`MAX_LINES`] and [`MAX_BYTES`].
+pub fn resolve_limits(config: Option<&ToolOutputConfig>) -> (usize, usize) {
+    let max_lines = config
+        .and_then(|c| c.max_lines)
+        .map(|v| usize::try_from(v.get()).unwrap_or(usize::MAX))
+        .unwrap_or(MAX_LINES);
+    let max_bytes = config
+        .and_then(|c| c.max_bytes)
+        .map(|v| usize::try_from(v.get()).unwrap_or(usize::MAX))
+        .unwrap_or(MAX_BYTES);
+    (max_lines, max_bytes)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,10 +51,30 @@ pub struct Truncate;
 
 impl Truncate {
     pub async fn output(content: &str, save_dir: &Path) -> std::io::Result<TruncationResult> {
+        Self::output_with_limits(content, save_dir, MAX_LINES, MAX_BYTES).await
+    }
+
+    /// Truncate output using optional `Config.tool_output` thresholds.
+    pub async fn output_with_config(
+        content: &str,
+        save_dir: &Path,
+        config: Option<&ToolOutputConfig>,
+    ) -> std::io::Result<TruncationResult> {
+        let (max_lines, max_bytes) = resolve_limits(config);
+        Self::output_with_limits(content, save_dir, max_lines, max_bytes).await
+    }
+
+    /// Truncate output using explicit `(max_lines, max_bytes)` thresholds.
+    pub async fn output_with_limits(
+        content: &str,
+        save_dir: &Path,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> std::io::Result<TruncationResult> {
         let original_bytes = content.len();
         let original_lines = content.lines().count();
 
-        let needs_truncation = original_bytes > MAX_BYTES || original_lines > MAX_LINES;
+        let needs_truncation = original_bytes > max_bytes || original_lines > max_lines;
 
         if !needs_truncation {
             return Ok(TruncationResult {
@@ -52,23 +88,38 @@ impl Truncate {
         }
 
         let lines: Vec<&str> = content.lines().collect();
-        let mut truncated_lines = lines.clone();
+        let mut truncated_lines = lines;
 
-        if truncated_lines.len() > MAX_LINES {
-            truncated_lines = truncated_lines.split_off(truncated_lines.len() - MAX_LINES);
+        if max_lines == 0 {
+            truncated_lines.clear();
+        } else if truncated_lines.len() > max_lines {
+            truncated_lines = truncated_lines.split_off(truncated_lines.len() - max_lines);
         }
 
         let mut truncated_content = truncated_lines.join("\n");
 
-        if truncated_content.len() > MAX_BYTES {
-            let bytes_to_take = MAX_BYTES.saturating_sub(100);
-            let start = truncated_content.len().saturating_sub(bytes_to_take);
-            // Round the start down to a valid UTF-8 boundary so a multibyte character
-            // is never split. Floor (rather than ceil) also keeps the tail slice
-            // non-empty: `start` is strictly below `len` here, and the adjustment
-            // moves it further down by at most 3 bytes.
-            let start = floor_char_boundary(&truncated_content, start);
-            truncated_content = format!("... [truncated]\n{}", &truncated_content[start..]);
+        if truncated_content.len() > max_bytes {
+            let overhead = TRUNCATED_PREFIX.len();
+            if max_bytes <= overhead {
+                let end = floor_char_boundary(&truncated_content, max_bytes);
+                truncated_content = truncated_content[..end].to_string();
+            } else {
+                // Keep the exact 100-byte headroom for standard/larger limits so
+                // existing boundary expectations stay unchanged; for small custom
+                // limits, reserve 3 bytes so UTF-8 floor rounding never exceeds `max_bytes`.
+                let bytes_to_take = if max_bytes >= 100 + overhead {
+                    max_bytes - 100
+                } else {
+                    (max_bytes - overhead).saturating_sub(3)
+                };
+                let start = truncated_content.len().saturating_sub(bytes_to_take);
+                // Round the start down to a valid UTF-8 boundary so a multibyte character
+                // is never split. Floor (rather than ceil) also keeps the tail slice
+                // non-empty: `start` is strictly below `len` here, and the adjustment
+                // moves it further down by at most 3 bytes.
+                let start = floor_char_boundary(&truncated_content, start);
+                truncated_content = format!("{TRUNCATED_PREFIX}{}", &truncated_content[start..]);
+            }
         }
 
         let truncated_bytes = truncated_content.len();
@@ -143,6 +194,7 @@ impl Truncate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU64;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -181,7 +233,77 @@ mod tests {
         assert!(result.truncated);
         assert!(result.truncated_bytes <= MAX_BYTES);
         let saved = std::fs::read_to_string(result.saved_to.unwrap()).unwrap();
-        assert!(saved.starts_with("... [truncated]\n"));
+        assert!(saved.starts_with(TRUNCATED_PREFIX));
+    }
+
+    #[test]
+    fn resolve_limits_falls_back_to_defaults() {
+        assert_eq!(resolve_limits(None), (MAX_LINES, MAX_BYTES));
+        let empty = ToolOutputConfig::default();
+        assert_eq!(resolve_limits(Some(&empty)), (MAX_LINES, MAX_BYTES));
+    }
+
+    #[test]
+    fn resolve_limits_applies_partial_and_full_overrides() {
+        let lines_only = ToolOutputConfig {
+            max_lines: NonZeroU64::new(42),
+            max_bytes: None,
+        };
+        assert_eq!(resolve_limits(Some(&lines_only)), (42, MAX_BYTES));
+
+        let both = ToolOutputConfig {
+            max_lines: NonZeroU64::new(10),
+            max_bytes: NonZeroU64::new(512),
+        };
+        assert_eq!(resolve_limits(Some(&both)), (10, 512));
+    }
+
+    #[tokio::test]
+    async fn output_with_config_applies_custom_line_and_byte_limits() {
+        let content = (0..20)
+            .map(|i| format!("Line {}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let dir = tempdir().unwrap();
+        let cfg = ToolOutputConfig {
+            max_lines: NonZeroU64::new(5),
+            max_bytes: None,
+        };
+
+        let result = Truncate::output_with_config(&content, dir.path(), Some(&cfg))
+            .await
+            .unwrap();
+
+        assert!(result.truncated);
+        assert_eq!(result.original_lines, 20);
+        assert_eq!(result.truncated_lines, 5);
+        let saved = std::fs::read_to_string(result.saved_to.unwrap()).unwrap();
+        assert!(saved.contains("Line 19"));
+        assert!(!saved.contains("Line 14"));
+    }
+
+    #[tokio::test]
+    async fn output_with_limits_handles_small_byte_caps_safely() {
+        let dir = tempdir().unwrap();
+
+        // Cap larger than prefix but smaller than 100 + prefix: stays within cap and valid UTF-8.
+        let content = "あ".repeat(40);
+        let result = Truncate::output_with_limits(&content, dir.path(), 100, 40)
+            .await
+            .unwrap();
+        assert!(result.truncated);
+        assert!(result.truncated_bytes <= 40);
+        let saved = std::fs::read_to_string(result.saved_to.unwrap()).unwrap();
+        assert!(saved.starts_with(TRUNCATED_PREFIX));
+
+        // Cap smaller than prefix: omits prefix and stays within cap without panic.
+        let result_tiny = Truncate::output_with_limits(&content, dir.path(), 100, 8)
+            .await
+            .unwrap();
+        assert!(result_tiny.truncated);
+        assert!(result_tiny.truncated_bytes <= 8);
+        let saved_tiny = std::fs::read_to_string(result_tiny.saved_to.unwrap()).unwrap();
+        assert_eq!(saved_tiny.len(), result_tiny.truncated_bytes);
     }
 
     /// 共通既定である 50 KiB が変わらないことを固定する。
@@ -219,7 +341,7 @@ mod tests {
         assert!(result.truncated);
         assert!(result.truncated_bytes <= MAX_BYTES);
         let saved = std::fs::read_to_string(result.saved_to.unwrap()).unwrap();
-        assert!(saved.starts_with("... [truncated]\n"));
+        assert!(saved.starts_with(TRUNCATED_PREFIX));
         // The multibyte character must survive intact, not be split mid-codepoint.
         assert!(saved.contains('あ'));
     }
