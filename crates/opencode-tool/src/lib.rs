@@ -74,9 +74,10 @@ pub(crate) const MAX_DIAGNOSTICS_PER_FILE: usize = 20;
 pub use external_directory::{
     assert_external_directory, ExternalDirectoryKind, ExternalDirectoryOptions,
 };
+/// `Tool` トレイトと実行コンテキストを再エクスポート。
+pub use opencode_config::ToolOutputConfig;
 /// ツールレジストリの公開 API を再エクスポート。
 pub use registry::*;
-/// `Tool` トレイトと実行コンテキストを再エクスポート。
 pub use tool::*;
 
 #[cfg(test)]

@@ -397,6 +397,8 @@ pub struct SessionPrompt {
     /// Compaction execution policy supplied by the server config. `new()`
     /// keeps the historical defaults so existing callers are unaffected.
     compaction_config: CompactionConfig,
+    /// Optional `Config.tool_output` thresholds propagated into `ToolContext`.
+    tool_output_config: Option<opencode_tool::ToolOutputConfig>,
 }
 
 impl SessionPrompt {
@@ -410,6 +412,7 @@ impl SessionPrompt {
             todo_get: None,
             file_times: Arc::new(Mutex::new(HashMap::new())),
             compaction_config: CompactionConfig::default(),
+            tool_output_config: None,
         }
     }
 
@@ -418,6 +421,16 @@ impl SessionPrompt {
     /// passing the executor-side config here is sufficient.
     pub fn with_compaction_config(mut self, config: CompactionConfig) -> Self {
         self.compaction_config = config;
+        self
+    }
+
+    /// Propagate optional `Config.tool_output` thresholds into tool executions
+    /// performed by the prompt loop (`ReadTool` / `BashTool`).
+    pub fn with_tool_output_config(
+        mut self,
+        config: Option<opencode_tool::ToolOutputConfig>,
+    ) -> Self {
+        self.tool_output_config = config;
         self
     }
 
@@ -1216,6 +1229,7 @@ impl SessionPrompt {
             self.todo_get.clone(),
             self.file_times.clone(),
             self.compaction_config.clone(),
+            self.tool_output_config.clone(),
         )
         .await;
 
@@ -1302,6 +1316,7 @@ impl SessionPrompt {
             self.todo_get.clone(),
             self.file_times.clone(),
             self.compaction_config.clone(),
+            self.tool_output_config.clone(),
         )
         .await;
 
@@ -1333,6 +1348,7 @@ impl SessionPrompt {
         todo_get: Option<opencode_tool::TodoGetCallback>,
         file_times: FileTimeMap,
         compaction_config: CompactionConfig,
+        tool_output_config: Option<opencode_tool::ToolOutputConfig>,
     ) -> anyhow::Result<()> {
         let mut step = 0u32;
         let provider_type = ProviderType::from_provider_id(&provider_id);
@@ -1747,6 +1763,7 @@ impl SessionPrompt {
                 )
                 .with_agent(String::new())
                 .with_abort(token.clone())
+                .with_tool_output(tool_output_config.clone())
                 .with_ask(
                     permission_callback
                         .clone()
