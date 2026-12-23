@@ -10,7 +10,7 @@ tags:
 verified:
   by: dsh
   at: "2026-11-19T07:33:31+09:00"
-updated: "2026-12-24T02:54:18+09:00"
+updated: "2026-12-24T03:12:58+09:00"
 ---
 
 ## 文書の位置付け
@@ -126,10 +126,10 @@ protocol version の拒否を返した場合に `"2025-11-25"` へフォール�
 明示指定時はその revision のみを使う。クライアントは `initialize` 応答の
 `protocolVersion` を参照せず、再 negotiation も行わない。
 `notifications/tools/list_changed` を受信すると tools を再ロードし
-`mcp.tools.changed` を発行する。`notifications/resources/list_changed` と
-`notifications/prompts/list_changed` は debug ログのみで、再ロード／
-イベント発行は未実装（capability も `tools.listChanged` のみを宣言）。
-`resources/list` の取得メソッド自体は実装済み (#53)。
+`mcp.tools.changed` を発行する。`notifications/resources/list_changed` は
+resource キャッシュを無効化し、次回参照時に `resources/list` を再取得する
+(#53, #59)。`notifications/prompts/list_changed` は debug ログのみで、
+再ロード／イベント発行は未実装（capability も `tools.listChanged` のみを宣言）。
 未マッピングのキーも parse を失敗させない。
 
 ### upstream 新規キーとキー名ズレ (2026-11-18, P-06)
@@ -167,7 +167,8 @@ object 要素は `{package: String, options?: Record<String, unknown>}`、
 Rust の `permissions` (tool permission rules) とは意味が異なるため流用しない。
 `worktree` は `{directory: String}` (非空・trim) のみ。両者は 2026-12-24 に
 `Config.policies` / `Config.worktree` として受理済み (PR #54 / #51)。
-runtime の適用は未配線である。
+`integration.use` の legacy resource 接頭辞 (`mcp:` / `skill:` / `plugin:`) は
+デコード時に正規化済み (#58)。runtime の適用は未配線である。
 
 alias を見送った理由:
 
@@ -278,8 +279,9 @@ snapshot ハッシュ)、provider 側の `enable_experimental` /
 - `GET /tool/ids` / `GET /tool` (#45): default tool registry の ID / schema を返す。
 - `GET /skill` (#46): プロジェクトルート配下の skill を `{name, description}` で返す。
 - `GET /command` (#49): `Config.command` を `{name, description?}` で返す。
+- `GET /vcs` (#55): `{ provider, branch: { current?, default? } }` を返す。
 
-引き続き 501 を返す主なルート: `/vcs`、`/doc`、`/resource`、`/lsp`、`/formatter`、
+引き続き 501 を返す主なルート: `/doc`、`/resource`、`/lsp`、`/formatter`、
 `/dispose`、`/experimental/*`、`/global/config`、session 配下の
 `/shell` / `/init` / `/summarize` など。
 
