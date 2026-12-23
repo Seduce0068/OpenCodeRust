@@ -181,11 +181,31 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(prefix: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Clock resolution is not guaranteed to distinguish two tests that
+        // start at the same instant, so add a process-local sequence number.
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock is before UNIX epoch")
             .as_nanos();
-        std::env::temp_dir().join(format!("{}-{}-{}", prefix, std::process::id(), nanos))
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "{}-{}-{}-{}",
+            prefix,
+            std::process::id(),
+            nanos,
+            sequence
+        ))
+    }
+
+    #[test]
+    fn unique_temp_dir_differs_within_one_process() {
+        assert_ne!(
+            unique_temp_dir("opencode-util-test"),
+            unique_temp_dir("opencode-util-test")
+        );
     }
 
     #[tokio::test]
