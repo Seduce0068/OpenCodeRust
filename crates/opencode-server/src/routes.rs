@@ -7204,12 +7204,29 @@ pub struct ToolInfo {
     pub description: String,
 }
 
-async fn list_tool_ids() -> Response {
-    not_implemented("tool ids")
+async fn list_tool_ids() -> Json<Vec<String>> {
+    let registry = create_default_registry().await;
+    let mut ids = registry.list_ids().await;
+    ids.sort();
+    Json(ids)
 }
 
-async fn list_tools(QueryParams(_params): QueryParams<HashMap<String, String>>) -> Response {
-    not_implemented("tools")
+async fn list_tools(
+    QueryParams(_params): QueryParams<HashMap<String, String>>,
+) -> Json<Vec<ToolInfo>> {
+    let registry = create_default_registry().await;
+    let mut tools: Vec<ToolInfo> = registry
+        .list_schemas()
+        .await
+        .into_iter()
+        .map(|schema| ToolInfo {
+            id: schema.name.clone(),
+            name: schema.name,
+            description: schema.description,
+        })
+        .collect();
+    tools.sort_by(|a, b| a.id.cmp(&b.id));
+    Json(tools)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -10255,14 +10272,29 @@ mod experimental_not_implemented_tests {
     }
 
     #[tokio::test]
-    async fn list_tool_ids_returns_501() {
-        assert_not_implemented(list_tool_ids().await, "tool ids").await;
+    async fn list_tool_ids_returns_sorted_registered_ids() {
+        let Json(ids) = list_tool_ids().await;
+        assert!(ids.contains(&"read".to_string()));
+        assert!(ids.contains(&"bash".to_string()));
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted);
     }
 
     #[tokio::test]
-    async fn list_tools_returns_501() {
-        let response = list_tools(QueryParams(HashMap::new())).await;
-        assert_not_implemented(response, "tools").await;
+    async fn list_tools_returns_sorted_tool_info() {
+        let Json(tools) = list_tools(QueryParams(HashMap::new())).await;
+        let read = tools
+            .iter()
+            .find(|tool| tool.id == "read")
+            .expect("read tool must be listed");
+        assert_eq!(read.name, "read");
+        assert!(!read.description.is_empty());
+
+        let ids: Vec<&str> = tools.iter().map(|tool| tool.id.as_str()).collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted);
     }
 
     #[tokio::test]
