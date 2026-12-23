@@ -25,6 +25,7 @@ use crate::message_v2::{
     MessagePath, MessageWithParts, ModelRef as V2ModelRef, Part as V2Part, StepFinishPart,
     StepStartPart, StepTokens, UserTime,
 };
+use crate::snapshot::Snapshot;
 use crate::summary::{summarize_into_session, SummarizeInput};
 use crate::system::SystemPrompt;
 use crate::{
@@ -401,6 +402,8 @@ pub struct SessionPrompt {
     tool_output_config: Option<opencode_tool::ToolOutputConfig>,
     /// Optional `Config.media` limits propagated into `ToolContext`.
     media_config: Option<opencode_tool::MediaConfig>,
+    /// Whether per-step git snapshots are recorded for summary/revert.
+    snapshots_enabled: bool,
 }
 
 impl SessionPrompt {
@@ -416,6 +419,7 @@ impl SessionPrompt {
             compaction_config: CompactionConfig::default(),
             tool_output_config: None,
             media_config: None,
+            snapshots_enabled: false,
         }
     }
 
@@ -441,6 +445,13 @@ impl SessionPrompt {
     /// by the prompt loop.
     pub fn with_media_config(mut self, config: Option<opencode_tool::MediaConfig>) -> Self {
         self.media_config = config;
+        self
+    }
+
+    /// Enable per-step git snapshots. `Config.snapshots` is upstream's switch;
+    /// the server passes it in, while library callers default to off.
+    pub fn with_snapshots_enabled(mut self, enabled: bool) -> Self {
+        self.snapshots_enabled = enabled;
         self
     }
 
@@ -1241,6 +1252,7 @@ impl SessionPrompt {
             self.compaction_config.clone(),
             self.tool_output_config.clone(),
             self.media_config.clone(),
+            self.snapshots_enabled,
         )
         .await;
 
@@ -1329,6 +1341,7 @@ impl SessionPrompt {
             self.compaction_config.clone(),
             self.tool_output_config.clone(),
             self.media_config.clone(),
+            self.snapshots_enabled,
         )
         .await;
 
@@ -1362,12 +1375,21 @@ impl SessionPrompt {
         compaction_config: CompactionConfig,
         tool_output_config: Option<opencode_tool::ToolOutputConfig>,
         media_config: Option<opencode_tool::MediaConfig>,
+        snapshots_enabled: bool,
     ) -> anyhow::Result<()> {
         let mut step = 0u32;
         let provider_type = ProviderType::from_provider_id(&provider_id);
         let mut post_first_step_ran = false;
+        // Finish snapshot of the previous step is taken lazily: the next loop
+        // turn (or loop exit) sees the file state after tool execution.
+        let mut pending_snapshot: Option<(usize, String)> = None;
 
         loop {
+            if let Some((message_index, start)) = pending_snapshot.take() {
+                if let Ok(finish) = Snapshot::track(Path::new(&session.directory)) {
+                    Self::record_step_snapshots(session, message_index, &start, &finish);
+                }
+            }
             if token.is_cancelled() {
                 tracing::info!("Prompt loop cancelled for session {}", session_id);
                 break;
@@ -1534,6 +1556,12 @@ impl SessionPrompt {
             });
             session.touch();
             Self::emit_session_update(update_hook.as_ref(), session);
+
+            if snapshots_enabled {
+                if let Ok(start) = Snapshot::track(Path::new(&session.directory)) {
+                    pending_snapshot = Some((assistant_index, start));
+                }
+            }
 
             // Consume stream events to build the assistant message incrementally.
             // tool_calls keyed by id: (name, input_json_fragments)
@@ -1843,6 +1871,12 @@ impl SessionPrompt {
             }
         }
 
+        if let Some((message_index, start)) = pending_snapshot.take() {
+            if let Ok(finish) = Snapshot::track(Path::new(&session.directory)) {
+                Self::record_step_snapshots(session, message_index, &start, &finish);
+            }
+        }
+
         // Abort handling: mark any pending tool calls as error when cancelled.
         // Mirrors TS processor.ts lines 393-409 where incomplete tool parts
         // are set to error status with "Tool execution aborted".
@@ -1855,6 +1889,25 @@ impl SessionPrompt {
         Self::emit_session_update(update_hook.as_ref(), session);
 
         Ok(())
+    }
+
+    /// Store a step's start/finish snapshot hashes on its assistant message.
+    /// Summary and revert read these metadata keys.
+    fn record_step_snapshots(
+        session: &mut Session,
+        message_index: usize,
+        start: &str,
+        finish: &str,
+    ) {
+        if let Some(message) = session.messages.get_mut(message_index) {
+            message
+                .metadata
+                .insert("step_start_snapshot".to_string(), serde_json::json!(start));
+            message.metadata.insert(
+                "step_finish_snapshot".to_string(),
+                serde_json::json!(finish),
+            );
+        }
     }
 
     fn emit_session_update(update_hook: Option<&SessionUpdateHook>, session: &Session) {
@@ -6762,5 +6815,49 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_step_snapshots_writes_metadata() {
+        let mut session = Session::new("project", ".");
+        session.add_user_message("hello");
+        session.add_assistant_message();
+        let index = session.messages.len() - 1;
+
+        SessionPrompt::record_step_snapshots(&mut session, index, "start", "finish");
+
+        assert_eq!(
+            session.messages[index].metadata.get("step_start_snapshot"),
+            Some(&serde_json::json!("start"))
+        );
+        assert_eq!(
+            session.messages[index].metadata.get("step_finish_snapshot"),
+            Some(&serde_json::json!("finish"))
+        );
+
+        // An out-of-range index is a no-op, not a panic.
+        SessionPrompt::record_step_snapshots(&mut session, index + 1, "a", "b");
+    }
+
+    #[tokio::test]
+    async fn step_snapshots_capture_file_changes() {
+        use crate::snapshot::Snapshot;
+
+        let dir = tempfile::tempdir().expect("tempdir should create");
+        std::fs::write(dir.path().join("note.txt"), "original").expect("write original");
+        let start = Snapshot::track(dir.path()).expect("track start");
+        std::fs::write(dir.path().join("note.txt"), "changed").expect("write changed");
+        let finish = Snapshot::track(dir.path()).expect("track finish");
+        assert_ne!(start, finish);
+
+        let mut session = Session::new("project", dir.path().to_string_lossy().to_string());
+        session.add_user_message("hello");
+        session.add_assistant_message();
+        let index = session.messages.len() - 1;
+        SessionPrompt::record_step_snapshots(&mut session, index, &start, &finish);
+        assert_eq!(
+            session.messages[index].metadata.get("step_start_snapshot"),
+            Some(&serde_json::json!(&start))
+        );
     }
 }

@@ -3557,7 +3557,8 @@ fn spawn_prompt_execution(
         .with_todo_hooks(todo_update, todo_get)
         .with_compaction_config(compaction_config)
         .with_tool_output_config(config.tool_output.clone())
-        .with_media_config(config.media.clone());
+        .with_media_config(config.media.clone())
+        .with_snapshots_enabled(config.snapshots.unwrap_or(false));
         // CFGAPPLY-04-R4: 純粋ヘルパへ抽出。フィールド値・順序は従来どおり。
         let input = build_prompt_input(PromptInputParts {
             session_id: &session_id,
