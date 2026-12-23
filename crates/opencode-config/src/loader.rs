@@ -1320,7 +1320,7 @@ fn is_safe_field_path(path: &str) -> bool {
 /// not recognize. Values are deliberately discarded: callers log only the
 /// key names. Only top-level keys are inspected here so the M-08 findings
 /// (`security.strictPermissionChecks`, `storage.gcBufferMb`,
-/// `references.gemini`) stay a single top-level warning; nested sections are
+/// `refs_unknown.gemini`) stay a single top-level warning; nested sections are
 /// handled by [`unknown_nested_config_keys`].
 fn unknown_config_keys(value: &serde_json::Value) -> Vec<String> {
     let Some(object) = value.as_object() else {

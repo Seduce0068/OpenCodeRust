@@ -356,7 +356,7 @@ M-38 で AbortHandle 保持が見送り済みである点も変更リスクの�
 | `references` | P-06 時点で既存・表未記載 | `ConfigReference.Info?` | 外部コンテキスト用のローカルディレクトリ / Git リポ |
 | `warming` | P-06 時点で既存・表未記載 | `ConfigWarming.Warming?` | 直近アクティブセッションの warm 維持 (既定 `false`) |
 
-上記 6 キーの Rust `Config` への反映・runtime 配線は未実施。
+上記 6 キーの Rust `Config` スキーマ受理（`known_config_keys` / `NESTED_SCHEMAS` / `Config::merge` 配線）は完了済み（PR #25〜#31: `automations` #25、`tool_output` #26/#27、`warming` #28、`media` #29、`references` #30、`identities` #31）。runtime 動作の配線は未実施。
 なお `Config.keybinds` の TUI 配線は PR #21 (`feat/wire-config-keybinds`) で対応中。
 
 ## 更新手順
