@@ -399,6 +399,8 @@ pub struct SessionPrompt {
     compaction_config: CompactionConfig,
     /// Optional `Config.tool_output` thresholds propagated into `ToolContext`.
     tool_output_config: Option<opencode_tool::ToolOutputConfig>,
+    /// Optional `Config.media` limits propagated into `ToolContext`.
+    media_config: Option<opencode_tool::MediaConfig>,
 }
 
 impl SessionPrompt {
@@ -413,6 +415,7 @@ impl SessionPrompt {
             file_times: Arc::new(Mutex::new(HashMap::new())),
             compaction_config: CompactionConfig::default(),
             tool_output_config: None,
+            media_config: None,
         }
     }
 
@@ -431,6 +434,13 @@ impl SessionPrompt {
         config: Option<opencode_tool::ToolOutputConfig>,
     ) -> Self {
         self.tool_output_config = config;
+        self
+    }
+
+    /// Propagate optional `Config.media` limits into tool executions performed
+    /// by the prompt loop.
+    pub fn with_media_config(mut self, config: Option<opencode_tool::MediaConfig>) -> Self {
+        self.media_config = config;
         self
     }
 
@@ -1230,6 +1240,7 @@ impl SessionPrompt {
             self.file_times.clone(),
             self.compaction_config.clone(),
             self.tool_output_config.clone(),
+            self.media_config.clone(),
         )
         .await;
 
@@ -1317,6 +1328,7 @@ impl SessionPrompt {
             self.file_times.clone(),
             self.compaction_config.clone(),
             self.tool_output_config.clone(),
+            self.media_config.clone(),
         )
         .await;
 
@@ -1349,6 +1361,7 @@ impl SessionPrompt {
         file_times: FileTimeMap,
         compaction_config: CompactionConfig,
         tool_output_config: Option<opencode_tool::ToolOutputConfig>,
+        media_config: Option<opencode_tool::MediaConfig>,
     ) -> anyhow::Result<()> {
         let mut step = 0u32;
         let provider_type = ProviderType::from_provider_id(&provider_id);
@@ -1764,6 +1777,7 @@ impl SessionPrompt {
                 .with_agent(String::new())
                 .with_abort(token.clone())
                 .with_tool_output(tool_output_config.clone())
+                .with_media(media_config.clone())
                 .with_ask(
                     permission_callback
                         .clone()
