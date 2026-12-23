@@ -312,7 +312,9 @@ impl CommandRegistry {
     fn render_template(&self, template: &str, ctx: CommandContext) -> String {
         let mut result = template.to_string();
 
-        for (i, arg) in ctx.arguments.iter().enumerate() {
+        // Highest index first: `$1` is a prefix of `$10`, so ascending order
+        // would rewrite `$10` as `<arg1>0`.
+        for (i, arg) in ctx.arguments.iter().enumerate().rev() {
             let placeholder = format!("${}", i + 1);
             result = result.replace(&placeholder, arg);
         }
@@ -461,6 +463,16 @@ mod tests {
 
         let result = registry.render_template("Hello $1 and $2. Project: ${PROJECT}", ctx);
         assert_eq!(result, "Hello arg1 and arg2. Project: test-project");
+    }
+
+    #[test]
+    fn test_render_template_does_not_confuse_double_digit_arguments() {
+        let registry = CommandRegistry::new();
+        let args: Vec<String> = (1..=10).map(|n| format!("arg{n}")).collect();
+        let ctx = CommandContext::new(PathBuf::from("/tmp")).with_arguments(args);
+
+        let result = registry.render_template("$10 then $1", ctx);
+        assert_eq!(result, "arg10 then arg1");
     }
 
     #[test]
