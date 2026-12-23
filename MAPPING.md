@@ -10,7 +10,7 @@ tags:
 verified:
   by: dsh
   at: "2026-11-19T07:33:31+09:00"
-updated: "2026-12-24T01:13:28+09:00"
+updated: "2026-12-24T02:06:42+09:00"
 ---
 
 ## 文書の位置付け
@@ -96,7 +96,11 @@ v1 `opencode/src` の subsystem (`agent`、`session`、`tool`、`permission`、
 | `providers` (複数形) | マッピング済み (`provider` へ正規化) |
 | `mcp.servers` | マッピング済み (config 層で `mcp` 直下へ展開) |
 | `mcp.timeout` (グローバル既定) | 受理済み (`McpConfig::timeout`) |
-| `snapshots` / `websearch` / `shell` | 未マッピング (未知キーとして無視) |
+| `websearch` / `shell` | 未マッピング (未知キーとして無視) |
+
+`snapshots` は `Config.snapshots` (`Option<bool>`) として受理する。legacy 名の
+`snapshot` も serde alias で受理し、書き出しは upstream ネイティブの
+`snapshots` へ揃える。runtime の snapshot 取得・revert 側の消費は未配線である。
 
 `providers` は `package` / `settings` / `headers` / `compatibility` を
 `provider` の `npm` / `base_url` / `api_key` / `options` へ変換する。
@@ -197,7 +201,7 @@ runtime 消費箇所は schema.rs 外に 0 件である (grep による事実確
 (`opencode-tui/src/context/app_context.rs`) → `KeybindRegistry::apply_config`
 へ反映する (PR #21)。そのため以下の未配線リストからは除外する。
 
-- `snapshot` (`Option<bool>`) — schema.rs 外の参照 0 件。
+- `snapshots` (`Option<bool>`、legacy `snapshot` alias) — runtime 参照 0 件。
 - `autoupdate` (`AutoUpdateMode`) — schema.rs 外の参照 0 件。
 - `enterprise` (`EnterpriseConfig`) — schema.rs 外の参照 0 件。
 - `experimental` (`ExperimentalConfig`) — schema.rs 外の参照 0 件。
@@ -211,11 +215,10 @@ runtime 消費箇所は schema.rs 外に 0 件である (grep による事実確
    — 2026-11-24 再確認。`Config.command` は loader
    (`crates/opencode-config/src/loader.rs:1459`、`:1638`) で parse され、
    `CommandConfig.subtask` (`crates/opencode-config/src/schema.rs:950-963`)
-   は `DeepMerge` に参加する。schema.rs 外の runtime 消費箇所は
-   0 件 (grep による事実確認)。server の `/command` エンドポイントは
-   `not_implemented("commands")` で 501 を返す
-   (`crates/opencode-server/src/routes.rs:7153-7154`)。`Config.command` の
-   runtime 消費経路が無いため、`subtask` 単独の配線は意味を持たない
+  は `DeepMerge` に参加する。2026-12-24 時点で `GET /command` が
+  `Config.command` を読み、`{name, description?}` を返す (PR #49)。
+  ただし `subtask` を含む他サブフィールドの runtime 消費箇所は 0 件で、
+  `subtask` 単独の配線は意味を持たない
    (R4: `POST /{id}/command` のキュー投入と CLI の `CommandRegistry` は
    別経路で動作するため「command 機能全体が未実装」ではない)。前出の
    「upstream 新規キーとキー名ズレ」節の表で `commands` が
@@ -264,6 +267,19 @@ snapshot ハッシュ)、provider 側の `enable_experimental` /
   `opencode-command` (upstream は `core/src` の module)。
 - `opencode-local-llm` は upstream に対応物がない (Ollama 用 stdio MCP)。
 - バイナリ名は `opencoderust` (upstream は `opencode`)。
+
+## 直近に実装した HTTP ルート (2026-12-24)
+
+2026-12-23〜24 の PR で、501 を返していた下記ルートを実装した。
+
+- `POST /session/{id}/unrevert` (#44): revert マーカーの snapshot を復元し、マーカーを解除する。
+- `GET /tool/ids` / `GET /tool` (#45): default tool registry の ID / schema を返す。
+- `GET /skill` (#46): プロジェクトルート配下の skill を `{name, description}` で返す。
+- `GET /command` (#49): `Config.command` を `{name, description?}` で返す。
+
+引き続き 501 を返す主なルート: `/vcs`、`/doc`、`/resource`、`/lsp`、`/formatter`、
+`/dispose`、`/experimental/*`、`/global/config`、session 配下の
+`/shell` / `/init` / `/summarize` など。
 
 ## /session/{id}/stream の位置付け (2026-11-19, M-46)
 
@@ -357,7 +373,7 @@ M-38 で AbortHandle 保持が見送り済みである点も変更リスクの�
 | `references` | P-06 時点で既存・表未記載 | `ConfigReference.Info?` | 外部コンテキスト用のローカルディレクトリ / Git リポ |
 | `warming` | P-06 時点で既存・表未記載 | `ConfigWarming.Warming?` | 直近アクティブセッションの warm 維持 (既定 `false`) |
 
-上記 6 キーの Rust `Config` スキーマ受理（`known_config_keys` / `NESTED_SCHEMAS` / `Config::merge` 配線）は完了済み（PR #25〜#31: `automations` #25、`tool_output` #26/#27、`warming` #28、`media` #29、`references` #30、`identities` #31、`ConfigLoader` のレイヤーマージ・round-trip 回帰テスト #36）。`tool_output` はサーバー実行経路（`opencode-server` → `SessionPrompt` → `ToolContext` → `ReadTool` / `BashTool`）への runtime 配線まで完了済み（PR #33〜#35, #37）。`media` は `media.image.max_base64_bytes` のみ `WebFetchTool` の画像 data URL 展開へ配線済みで、`auto_resize` / `max_width` / `max_height` と `ReadTool` 側の適用は未実施。残り 4 キー（`automations` / `warming` / `references` / `identities`）の runtime 動作の配線は未実施。
+上記 6 キーの Rust `Config` スキーマ受理（`known_config_keys` / `NESTED_SCHEMAS` / `Config::merge` 配線）は完了済み（PR #25〜#31: `automations` #25、`tool_output` #26/#27、`warming` #28、`media` #29、`references` #30、`identities` #31、`ConfigLoader` のレイヤーマージ・round-trip 回帰テスト #36）。`tool_output` はサーバー実行経路（`opencode-server` → `SessionPrompt` → `ToolContext` → `ReadTool` / `BashTool`）への runtime 配線まで完了済み（PR #33〜#35, #37）。`media` は `media.image.max_base64_bytes` を `WebFetchTool` と `ReadTool` の画像 data URL 展開へ配線済み（PR #40, #41）で、`auto_resize` / `max_width` / `max_height` は未実施。`snapshots` は upstream ネイティブ名で受理済み（PR #43、legacy `snapshot` alias）。残り 4 キー（`automations` / `warming` / `references` / `identities`）の runtime 動作の配線は未実施。
 なお `Config.keybinds` の TUI 配線は PR #21 (`feat/wire-config-keybinds`) で完了済み。
 
 ## 更新手順
