@@ -6574,4 +6574,107 @@ mod wellknown_permissions_tests {
         assert!(parse_markdown_command(&big_cmd, dir.path()).is_none());
         assert!(parse_markdown_agent(&big_agent, dir.path()).is_none());
     }
+
+    #[test]
+    fn load_from_str_round_trips_and_preserves_siblings_for_upstream_six_keys() {
+        let mut loader = ConfigLoader::new().without_global_config();
+        let base = r#"{
+            "automations": false,
+            "tool_output": {"max_lines": 500, "max_bytes": 4096},
+            "warming": {"prompt": "ping", "interval": "auto", "duration": "30 minutes"},
+            "media": {"image": {"auto_resize": true, "max_width": 1920, "max_height": 1080}},
+            "references": {
+                "docs": "https://example.com/repo.git",
+                "local": {"path": "../notes", "hidden": true}
+            },
+            "identities": {
+                "sso": {
+                    "type": "oidc",
+                    "name": "Acme SSO",
+                    "issuer": "https://idp.example.com",
+                    "client_id": "cli",
+                    "token": "id",
+                    "callback_port": 8400
+                },
+                "cli": {
+                    "type": "command",
+                    "name": "Local Token",
+                    "command": ["tok", "print"]
+                }
+            }
+        }"#;
+        let overlay = r#"{
+            "automations": true,
+            "tool_output": {"max_bytes": 8192},
+            "warming": {"interval": "5 minutes"},
+            "media": {"image": {"max_width": 1280, "max_base64_bytes": 524288}},
+            "references": {
+                "docs": {"repository": "owner/repo", "branch": "main", "description": "API docs"}
+            },
+            "identities": {
+                "sso": {"type": "command", "name": "Acme CLI", "command": ["acme-auth"]}
+            }
+        }"#;
+
+        loader.load_from_str(base).expect("load base");
+        loader.load_from_str(overlay).expect("load overlay");
+
+        let merged = loader.get_config();
+        assert_eq!(merged.automations, Some(true));
+
+        let tool_output = merged.tool_output.as_ref().expect("tool_output");
+        assert_eq!(tool_output.max_lines.map(u64::from), Some(500));
+        assert_eq!(tool_output.max_bytes.map(u64::from), Some(8192));
+
+        assert_eq!(
+            merged.warming,
+            Some(crate::WarmingConfig::Options(crate::WarmingOptions {
+                prompt: Some("ping".to_string()),
+                interval: Some("5 minutes".to_string()),
+                duration: Some("30 minutes".to_string()),
+            }))
+        );
+
+        let image = merged
+            .media
+            .as_ref()
+            .and_then(|m| m.image.as_ref())
+            .expect("media.image");
+        assert_eq!(image.auto_resize, Some(true));
+        assert_eq!(image.max_width.map(u64::from), Some(1280));
+        assert_eq!(image.max_height.map(u64::from), Some(1080));
+        assert_eq!(image.max_base64_bytes.map(u64::from), Some(524288));
+
+        let refs = merged.references.as_ref().expect("references");
+        assert_eq!(refs.len(), 2);
+        assert!(refs.contains_key("local"));
+        assert!(matches!(
+            refs.get("docs"),
+            Some(crate::ReferenceEntry::Git(g))
+                if g.repository == "owner/repo"
+                    && g.branch.as_deref() == Some("main")
+                    && g.description.as_deref() == Some("API docs")
+        ));
+
+        let ids = merged.identities.as_ref().expect("identities");
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains_key("cli"));
+        assert!(matches!(
+            ids.get("sso"),
+            Some(crate::IdentityConfig::Command(c))
+                if c.name == "Acme CLI" && c.command == vec!["acme-auth".to_string()]
+        ));
+
+        // Round-trip through JSON serialization and a fresh ConfigLoader.
+        let json = serde_json::to_string(&merged).expect("serialize merged config");
+        let mut round_trip_loader = ConfigLoader::new().without_global_config();
+        round_trip_loader
+            .load_from_str(&json)
+            .expect("reload serialized config");
+        let reloaded = round_trip_loader.get_config();
+        assert_eq!(
+            serde_json::to_value(&reloaded).unwrap(),
+            serde_json::to_value(&merged).unwrap()
+        );
+    }
 }
