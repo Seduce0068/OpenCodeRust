@@ -2155,14 +2155,13 @@ mod tests {
         assert!(reader.is_empty(), "must drain to EOF");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn bash_tool_respects_tool_output_max_bytes() {
         use opencode_config::ToolOutputConfig;
         use std::num::NonZeroU64;
 
-        let dir =
-            std::env::temp_dir().join(format!("opencode-bash-cfg-bytes-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
 
         let tool = BashTool::new();
         let cfg = ToolOutputConfig {
@@ -2172,7 +2171,7 @@ mod tests {
         let res = tool
             .execute(
                 serde_json::json!({ "command": "printf '0123456789\\nabcdefghij\\n'", "description": "test tool_output max_bytes" }),
-                context(&dir.to_string_lossy()).with_tool_output(Some(cfg)),
+                context(&dir.path().to_string_lossy()).with_tool_output(Some(cfg)),
             )
             .await
             .expect("bash tool should succeed");
@@ -2181,7 +2180,5 @@ mod tests {
         assert!(res.output.contains("0123456789"));
         assert!(!res.output.contains("abcdefghij"));
         assert!(res.output.contains("(Output truncated at 16 bytes)"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

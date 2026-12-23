@@ -136,7 +136,7 @@ impl Tool for ReadTool {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "The maximum number of lines to read (defaults to 2000)"
+                    "description": "The maximum number of lines to read (defaults to 2000, or tool_output.max_lines when configured)"
                 }
             },
             "required": ["file_path"]
