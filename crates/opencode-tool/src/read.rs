@@ -5,9 +5,11 @@ use tokio::io::AsyncReadExt;
 use walkdir::WalkDir;
 
 use crate::tool::parse_usize_arg;
+#[cfg(test)]
 use crate::truncation::MAX_BYTES;
 use crate::{Metadata, Tool, ToolContext, ToolError, ToolResult};
 
+#[cfg(test)]
 const DEFAULT_READ_LIMIT: usize = 2000;
 const MAX_LINE_LENGTH: usize = 2000;
 /// Maximum raw file size loaded into memory by `ReadTool` (16 MiB).
@@ -153,7 +155,8 @@ impl Tool for ReadTool {
 
         let offset: usize = parse_usize_arg(&args, "offset", 1)?;
 
-        let limit: usize = parse_usize_arg(&args, "limit", DEFAULT_READ_LIMIT)?;
+        let (default_read_limit, max_bytes) = ctx.tool_output_limits();
+        let limit: usize = parse_usize_arg(&args, "limit", default_read_limit)?;
 
         if offset < 1 {
             return Err(ToolError::InvalidArguments("offset must be >= 1".into()));
@@ -242,6 +245,7 @@ impl Tool for ReadTool {
             &content,
             offset,
             limit,
+            max_bytes,
             title,
             &ctx.project_root,
         )
@@ -421,12 +425,14 @@ async fn read_directory(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_file_content(
     path: &Path,
     path_str: &str,
     content: &[u8],
     offset: usize,
     limit: usize,
+    max_bytes: usize,
     title: String,
     project_root: &str,
 ) -> Result<ToolResult, ToolError> {
@@ -458,7 +464,7 @@ async fn read_file_content(
         };
 
         let size = line.len() + if result_lines.is_empty() { 0 } else { 1 };
-        if bytes + size > MAX_BYTES {
+        if bytes + size > max_bytes {
             truncated_by_bytes = true;
             break;
         }
@@ -483,7 +489,7 @@ async fn read_file_content(
     } else if truncated_by_bytes {
         format!(
             "\n\n(Output truncated at {} bytes. Use 'offset' parameter to read beyond line {})",
-            MAX_BYTES, last_read_line
+            max_bytes, last_read_line
         )
     } else if has_more_lines {
         format!(
@@ -720,6 +726,7 @@ mod tests {
             content,
             1,
             0,
+            MAX_BYTES,
             "test".to_string(),
             "/tmp",
         )
@@ -743,6 +750,7 @@ mod tests {
             content,
             2,
             usize::MAX,
+            MAX_BYTES,
             "test".to_string(),
             "/tmp",
         )
@@ -780,6 +788,7 @@ mod tests {
             line.as_bytes(),
             1,
             1,
+            MAX_BYTES,
             "test".to_string(),
             "/tmp",
         )
@@ -1013,6 +1022,91 @@ mod tests {
             Some("hello")
         );
         assert_eq!(read_utf8_file_bounded(&over_file, 16).await, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_tool_respects_tool_output_max_lines_when_limit_omitted() {
+        use opencode_config::ToolOutputConfig;
+        use std::num::NonZeroU64;
+
+        let dir =
+            std::env::temp_dir().join(format!("opencode-read-cfg-lines-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lines.txt");
+        let body = (1..=10)
+            .map(|i| format!("line {}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&file, body).unwrap();
+
+        let tool = ReadTool::new();
+        let cfg = ToolOutputConfig {
+            max_lines: NonZeroU64::new(3),
+            max_bytes: None,
+        };
+        let res = tool
+            .execute(
+                serde_json::json!({ "file_path": file.to_string_lossy() }),
+                context(&dir).with_tool_output(Some(cfg.clone())),
+            )
+            .await
+            .unwrap();
+        assert!(res.truncated);
+        assert!(res.output.contains("3: line 3"));
+        assert!(!res.output.contains("4: line 4"));
+        assert!(res
+            .output
+            .contains("Use 'offset' parameter to read beyond line 3"));
+
+        // Explicit `limit` argument still takes precedence over default `max_lines`.
+        let res_override = tool
+            .execute(
+                serde_json::json!({ "file_path": file.to_string_lossy(), "limit": 5 }),
+                context(&dir).with_tool_output(Some(cfg)),
+            )
+            .await
+            .unwrap();
+        assert!(res_override.truncated);
+        assert!(res_override.output.contains("5: line 5"));
+        assert!(!res_override.output.contains("6: line 6"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_tool_respects_tool_output_max_bytes() {
+        use opencode_config::ToolOutputConfig;
+        use std::num::NonZeroU64;
+
+        let dir =
+            std::env::temp_dir().join(format!("opencode-read-cfg-bytes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bytes.txt");
+        // Each line is 20 bytes; 2 lines + 1 newline = 41 bytes <= 45, 3rd line pushes to 62 > 45.
+        let line = "a".repeat(20);
+        let body = format!("{line}\n{line}\n{line}\n{line}\n");
+        std::fs::write(&file, body).unwrap();
+
+        let tool = ReadTool::new();
+        let cfg = ToolOutputConfig {
+            max_lines: None,
+            max_bytes: NonZeroU64::new(45),
+        };
+        let res = tool
+            .execute(
+                serde_json::json!({ "file_path": file.to_string_lossy() }),
+                context(&dir).with_tool_output(Some(cfg)),
+            )
+            .await
+            .unwrap();
+        assert!(res.truncated);
+        assert!(res.output.contains("2: "));
+        assert!(!res.output.contains("3: "));
+        assert!(res.output.contains(
+            "Output truncated at 45 bytes. Use 'offset' parameter to read beyond line 2"
+        ));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
