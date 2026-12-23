@@ -7752,8 +7752,22 @@ async fn apply_plugin_config_hooks(loader: &Arc<PluginLoader>, config: &mut AppC
     }
 }
 
-async fn list_skills() -> Response {
-    not_implemented("skill")
+#[derive(Debug, Serialize)]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+}
+
+fn skill_infos_at(base: &std::path::Path) -> Vec<SkillInfo> {
+    opencode_tool::skill::list_available_skills_from(base)
+        .into_iter()
+        .map(|(name, description)| SkillInfo { name, description })
+        .collect()
+}
+
+async fn list_skills() -> Json<Vec<SkillInfo>> {
+    let base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    Json(skill_infos_at(&base))
 }
 
 async fn get_lsp_status() -> Response {
@@ -10243,8 +10257,22 @@ mod experimental_not_implemented_tests {
     }
 
     #[tokio::test]
-    async fn list_skills_returns_501() {
-        assert_not_implemented(list_skills().await, "skill").await;
+    async fn skill_infos_at_lists_project_skills() {
+        let dir = std::env::temp_dir().join(format!("ocr-skills-{}", uuid::Uuid::new_v4()));
+        let skill = dir.join(".opencode/skills/demo/SKILL.md");
+        std::fs::create_dir_all(skill.parent().expect("skill parent")).expect("create skill dir");
+        std::fs::write(
+            &skill,
+            "---\nname: demo\ndescription: demo skill\n---\nbody\n",
+        )
+        .expect("write skill");
+
+        let skills = skill_infos_at(&dir);
+        assert!(skills
+            .iter()
+            .any(|skill| skill.name == "demo" && skill.description == "demo skill"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
