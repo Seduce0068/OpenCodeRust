@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
@@ -218,6 +219,68 @@ pub struct ListResourcesResult {
 pub struct ReadResourceResult {
     #[serde(default)]
     pub contents: Vec<ResourceContent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListPromptsParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptArgument {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Prompt {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<PromptArgument>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListPromptsResult {
+    #[serde(default)]
+    pub prompts: Vec<Prompt>,
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetPromptParams {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetPromptResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<PromptMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptMessage {
+    pub role: PromptRole,
+    pub content: ContentBlock,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptRole {
+    User,
+    Assistant,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -502,6 +565,61 @@ mod tests {
         assert_eq!(result.resources[0].mime_type.as_deref(), Some("text/plain"));
         assert_eq!(result.resources[0].size, Some(3));
         assert_eq!(result.next_cursor.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn prompts_protocol_round_trips_camel_case_fields() {
+        let params = serde_json::to_value(ListPromptsParams {
+            cursor: Some("c1".into()),
+        })
+        .expect("serialize params");
+        assert_eq!(params, json!({ "cursor": "c1" }));
+
+        let result: ListPromptsResult = serde_json::from_str(
+            r#"{
+                "prompts": [{
+                    "name": "review",
+                    "title": "Review",
+                    "description": "d",
+                    "arguments": [
+                        { "name": "path", "description": "p", "required": true },
+                        { "name": "mode" }
+                    ]
+                }],
+                "nextCursor": "c2"
+            }"#,
+        )
+        .expect("deserialize prompts");
+        assert_eq!(result.prompts[0].name, "review");
+        assert!(result.prompts[0].arguments[0].required);
+        assert!(!result.prompts[0].arguments[1].required);
+        assert_eq!(result.next_cursor.as_deref(), Some("c2"));
+
+        let params = serde_json::to_value(GetPromptParams {
+            name: "review".into(),
+            arguments: Some(std::collections::HashMap::from([(
+                "path".to_string(),
+                "src".to_string(),
+            )])),
+        })
+        .expect("serialize get params");
+        assert_eq!(
+            params,
+            json!({ "name": "review", "arguments": { "path": "src" } })
+        );
+
+        let result: GetPromptResult = serde_json::from_str(
+            r#"{
+                "description": "d",
+                "messages": [{
+                    "role": "user",
+                    "content": { "type": "text", "text": "hello" }
+                }]
+            }"#,
+        )
+        .expect("deserialize prompt result");
+        assert_eq!(result.messages[0].role, PromptRole::User);
+        assert_eq!(result.messages[0].content.text.as_deref(), Some("hello"));
     }
 
     // MCP 仕様の wire format は camelCase。snake_case で送出すると
