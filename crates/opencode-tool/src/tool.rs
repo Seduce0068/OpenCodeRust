@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use opencode_config::ToolOutputConfig;
+use opencode_config::{MediaConfig, ToolOutputConfig};
 
 use crate::ToolRegistry;
 
@@ -424,6 +424,7 @@ pub struct ToolContext {
     pub project_root: String,
     pub registry: Option<Arc<ToolRegistry>>,
     pub tool_output: Option<ToolOutputConfig>,
+    pub media: Option<MediaConfig>,
     #[cfg(feature = "lsp")]
     pub lsp_registry: Option<Arc<LspClientRegistry>>,
 }
@@ -457,6 +458,7 @@ impl ToolContext {
             project_root: directory,
             registry: None,
             tool_output: None,
+            media: None,
             #[cfg(feature = "lsp")]
             lsp_registry: None,
         }
@@ -480,6 +482,23 @@ impl ToolContext {
     pub fn with_tool_output(mut self, tool_output: Option<ToolOutputConfig>) -> Self {
         self.tool_output = tool_output;
         self
+    }
+
+    /// Propagate `Config.media` limits into tool executions.
+    pub fn with_media(mut self, media: Option<MediaConfig>) -> Self {
+        self.media = media;
+        self
+    }
+
+    /// Effective `Config.media.image.max_base64_bytes`, if configured.
+    ///
+    /// Values that do not fit in `usize` are ignored rather than truncated.
+    pub fn image_max_base64_bytes(&self) -> Option<usize> {
+        self.media
+            .as_ref()
+            .and_then(|media| media.image.as_ref())
+            .and_then(|image| image.max_base64_bytes)
+            .and_then(|value| usize::try_from(value.get()).ok())
     }
 
     /// Resolve effective `(max_lines, max_bytes)` tool output thresholds from
@@ -854,6 +873,7 @@ impl std::fmt::Debug for ToolContext {
             .field("directory", &self.directory)
             .field("worktree", &self.worktree)
             .field("tool_output", &self.tool_output)
+            .field("media", &self.media)
             .finish()
     }
 }
@@ -1240,5 +1260,26 @@ mod tests {
             max_bytes: NonZeroU64::new(1024),
         }));
         assert_eq!(custom_ctx.tool_output_limits(), (50, 1024));
+    }
+
+    #[test]
+    fn tool_context_resolves_image_max_base64_bytes() {
+        use opencode_config::{MediaConfig, MediaImageConfig};
+        use std::num::NonZeroU64;
+
+        let default_ctx = ToolContext::new("s".into(), "m".into(), "/work".into());
+        assert_eq!(default_ctx.image_max_base64_bytes(), None);
+
+        let configured = default_ctx.clone().with_media(Some(MediaConfig {
+            image: Some(MediaImageConfig {
+                max_base64_bytes: NonZeroU64::new(2048),
+                ..MediaImageConfig::default()
+            }),
+        }));
+        assert_eq!(configured.image_max_base64_bytes(), Some(2048));
+
+        // `media` があっても `image` が無ければ上限は未設定として扱う。
+        let no_image = default_ctx.with_media(Some(MediaConfig { image: None }));
+        assert_eq!(no_image.image_max_base64_bytes(), None);
     }
 }

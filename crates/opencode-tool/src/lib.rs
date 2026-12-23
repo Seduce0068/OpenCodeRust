@@ -75,7 +75,7 @@ pub use external_directory::{
     assert_external_directory, ExternalDirectoryKind, ExternalDirectoryOptions,
 };
 /// ツール出力の切り詰め設定を再エクスポート。
-pub use opencode_config::ToolOutputConfig;
+pub use opencode_config::{MediaConfig, ToolOutputConfig};
 /// ツールレジストリの公開 API を再エクスポート。
 pub use registry::*;
 /// `Tool` トレイトと実行コンテキストを再エクスポート。

@@ -95,19 +95,30 @@ async fn read_body_limited(response: reqwest::Response) -> Result<Vec<u8>, ToolE
     Ok(bytes)
 }
 
-/// 画像バイトを base64 データ URL に展開する。展開後のサイズにも同じ 5MB 上限を適用する。
-fn encode_image_data_url(mime: &str, bytes: &[u8]) -> Result<String, ToolError> {
+/// 画像バイトを base64 データ URL に展開する。
+///
+/// base64 本文の長さは `max_base64_bytes` で制限する。未設定時は従来どおり
+/// [`MAX_RESPONSE_SIZE`] を使う。
+fn encode_image_data_url(
+    mime: &str,
+    bytes: &[u8],
+    max_base64_bytes: Option<usize>,
+) -> Result<String, ToolError> {
     let base64_content = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
-    let data_url = format!("data:{mime};base64,{base64_content}");
-    if data_url.len() > MAX_RESPONSE_SIZE {
-        return Err(response_too_large_error());
+    if base64_content.len() > max_base64_bytes.unwrap_or(MAX_RESPONSE_SIZE) {
+        return Err(image_too_large_error());
     }
-    Ok(data_url)
+    Ok(format!("data:{mime};base64,{base64_content}"))
 }
 
 /// 上限超過の共通エラー。URL やトークン値は一切含めない。
 fn response_too_large_error() -> ToolError {
     ToolError::ExecutionError("Response too large (exceeds 5MB limit)".to_string())
+}
+
+/// 画像の base64 展開が設定上限を超えた場合の固定エラー。
+fn image_too_large_error() -> ToolError {
+    ToolError::ExecutionError("Image too large after base64 encoding".to_string())
 }
 
 /// IPv4 アドレスが SSRF 保護のために拒否すべき範囲かどうかを判定する（純粋関数）。
@@ -434,7 +445,7 @@ impl Tool for WebFetchTool {
             && mime != "image/vnd.fastbidsheet";
 
         if is_image {
-            let data_url = encode_image_data_url(&mime, &bytes)?;
+            let data_url = encode_image_data_url(&mime, &bytes, ctx.image_max_base64_bytes())?;
             let output = format!(
                 "Image fetched successfully.\n\n<attachment type=\"image\" mimeType=\"{}\" url=\"{}\" size=\"{}\" data=\"{}\" />",
                 mime, display_url, bytes.len(), data_url
@@ -1037,18 +1048,33 @@ mod tests {
         server.await.expect("server task");
     }
 
-    /// 画像の base64 展開も元バイトと同じ 5MB 上限内に収まること。
+    /// 画像の base64 展開も既定では従来の 5MB 上限内に収まること。
     #[test]
     fn image_base64_expansion_is_capped_by_same_limit() {
         let small = vec![b'x'; MAX_RESPONSE_SIZE / 2];
-        let url = encode_image_data_url("image/png", &small).expect("small image");
+        let url = encode_image_data_url("image/png", &small, None).expect("small image");
         assert!(url.starts_with("data:image/png;base64,"));
         assert!(url.len() <= MAX_RESPONSE_SIZE);
 
         // 生バイトが 5MB 以下でも base64 展開で 5MB を超えれば拒否する。
         let too_big = vec![b'x'; MAX_RESPONSE_SIZE];
-        let error = encode_image_data_url("image/png", &too_big)
+        let error = encode_image_data_url("image/png", &too_big, None)
             .expect_err("base64 expansion beyond 5MB must be rejected");
+        assert!(matches!(error, ToolError::ExecutionError(_)));
+    }
+
+    /// `media.image.max_base64_bytes` が指定されていればそちらを優先すること。
+    #[test]
+    fn image_base64_expansion_respects_configured_limit() {
+        let bytes = vec![b'x'; 300];
+        let base64_len = bytes.len().div_ceil(3) * 4;
+
+        let url = encode_image_data_url("image/png", &bytes, Some(base64_len))
+            .expect("exactly at the configured limit is accepted");
+        assert!(url.starts_with("data:image/png;base64,"));
+
+        let error = encode_image_data_url("image/png", &bytes, Some(base64_len - 1))
+            .expect_err("base64 expansion beyond the configured limit must be rejected");
         assert!(matches!(error, ToolError::ExecutionError(_)));
     }
 }
