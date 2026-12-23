@@ -1282,7 +1282,8 @@ fn migrate_global_config_once() {
 
 #[derive(Parser)]
 #[command(name = "opencoderust")]
-#[command(about = "OpenCode - Open source AI coding agent", long_about = None)]
+#[command(version)]
+#[command(about = "OpenCodeRust - Open source AI coding agent", long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -8557,6 +8558,21 @@ mod tests {
             cli.command,
             Some(Commands::Upgrade { target: None, .. })
         ));
+    }
+
+    #[test]
+    fn cli_exposes_version_flag_and_current_brand() {
+        let err = match Cli::try_parse_from(["opencoderust", "--version"]) {
+            Ok(_) => panic!("--version must short-circuit with the version"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(err.to_string().contains(env!("CARGO_PKG_VERSION")));
+
+        let cmd = <Cli as clap::CommandFactory>::command();
+        assert!(cmd
+            .get_about()
+            .is_some_and(|about| about.to_string().contains("OpenCodeRust")));
     }
 
     #[test]
