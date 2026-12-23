@@ -310,29 +310,76 @@ impl CommandRegistry {
     }
 
     fn render_template(&self, template: &str, ctx: CommandContext) -> String {
-        let mut result = template.to_string();
+        let mut result = String::with_capacity(template.len());
+        let mut rest = template;
 
-        // Highest index first: `$1` is a prefix of `$10`, so ascending order
-        // would rewrite `$10` as `<arg1>0`.
-        for (i, arg) in ctx.arguments.iter().enumerate().rev() {
-            let placeholder = format!("${}", i + 1);
-            result = result.replace(&placeholder, arg);
+        while let Some(index) = rest.find('$') {
+            result.push_str(&rest[..index]);
+            let tail = &rest[index..];
+            match Self::resolve_placeholder(tail, &ctx) {
+                Some((value, consumed)) => {
+                    result.push_str(&value);
+                    rest = &tail[consumed..];
+                }
+                None => {
+                    result.push('$');
+                    rest = &tail[1..];
+                }
+            }
         }
-
-        let all_args = ctx.arguments.join(" ");
-        result = result.replace("$ARGUMENTS", &all_args);
-
-        for (key, value) in &ctx.variables {
-            let placeholder = format!("${{{}}}", key);
-            result = result.replace(&placeholder, value);
-        }
-
-        for (key, value) in std::env::vars() {
-            let placeholder = format!("$ENV_{}", key);
-            result = result.replace(&placeholder, &value);
-        }
-
+        result.push_str(rest);
         result
+    }
+
+    /// Resolve one `$...` placeholder at the start of `input`.
+    ///
+    /// Returns the replacement and the number of bytes consumed. The template
+    /// is scanned once, so a placeholder inside a replacement is never expanded
+    /// a second time.
+    fn resolve_placeholder(input: &str, ctx: &CommandContext) -> Option<(String, usize)> {
+        if let Some(braced) = input.strip_prefix("${") {
+            let end = braced.find('}')?;
+            let key = &braced[..end];
+            return ctx
+                .variables
+                .get(key)
+                .map(|value| (value.clone(), 2 + end + 1));
+        }
+
+        if let Some(rest) = input.strip_prefix("$ARGUMENTS") {
+            if !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                return Some((ctx.arguments.join(" "), "$ARGUMENTS".len()));
+            }
+        }
+
+        if let Some(rest) = input.strip_prefix("$ENV_") {
+            let name_len = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if name_len > 0 {
+                let name = &rest[..name_len];
+                return std::env::var(name).ok().map(|value| (value, 5 + name_len));
+            }
+        }
+
+        let digits = input[1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if digits > 0 {
+            let index: usize = input[1..1 + digits].parse().ok()?;
+            if index > 0 {
+                return ctx
+                    .arguments
+                    .get(index - 1)
+                    .map(|value| (value.clone(), 1 + digits));
+            }
+        }
+
+        None
     }
 }
 
@@ -473,6 +520,25 @@ mod tests {
 
         let result = registry.render_template("$10 then $1", ctx);
         assert_eq!(result, "arg10 then arg1");
+    }
+
+    #[test]
+    fn test_render_template_does_not_reprocess_inserted_text() {
+        let registry = CommandRegistry::new();
+        let ctx = CommandContext::new(PathBuf::from("/tmp"))
+            .with_arguments(vec!["$2".to_string(), "B".to_string()]);
+        assert_eq!(registry.render_template("$1 and $2", ctx), "$2 and B");
+
+        let ctx = CommandContext::new(PathBuf::from("/tmp")).with_arguments(vec!["$1".to_string()]);
+        assert_eq!(registry.render_template("$ARGUMENTS", ctx), "$1");
+    }
+
+    #[test]
+    fn test_render_template_leaves_unknown_index_untouched() {
+        let registry = CommandRegistry::new();
+        let ctx =
+            CommandContext::new(PathBuf::from("/tmp")).with_arguments(vec!["only".to_string()]);
+        assert_eq!(registry.render_template("$10 and $1", ctx), "$10 and only");
     }
 
     #[test]
