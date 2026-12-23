@@ -7704,8 +7704,83 @@ struct PathQuery {
     directory: Option<String>,
 }
 
-async fn get_vcs_info() -> Response {
-    not_implemented("vcs")
+#[derive(Debug, Default, Serialize)]
+pub struct VcsBranchInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VcsInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub branch: VcsBranchInfo,
+}
+
+async fn git_stdout(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+async fn vcs_info_at(dir: &std::path::Path) -> VcsInfo {
+    if git_stdout(dir, &["rev-parse", "--is-inside-work-tree"])
+        .await
+        .is_none()
+    {
+        return VcsInfo {
+            provider: None,
+            branch: VcsBranchInfo::default(),
+        };
+    }
+
+    let current = git_stdout(dir, &["branch", "--show-current"])
+        .await
+        .filter(|branch| !branch.is_empty());
+    let remote_default = git_stdout(
+        dir,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .await
+    .and_then(|remote_head| {
+        remote_head
+            .rsplit_once('/')
+            .map(|(_, branch)| branch.to_string())
+    });
+    let default = match remote_default {
+        Some(branch) => Some(branch),
+        None => git_stdout(dir, &["config", "--get", "init.defaultBranch"])
+            .await
+            .filter(|branch| !branch.is_empty()),
+    };
+
+    VcsInfo {
+        provider: Some("git".to_string()),
+        branch: VcsBranchInfo { current, default },
+    }
+}
+
+async fn get_vcs_info(QueryParams(query): QueryParams<PathQuery>) -> Json<VcsInfo> {
+    let dir = query
+        .directory
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
+    Json(vcs_info_at(&dir).await)
 }
 
 #[derive(Debug, Serialize)]
@@ -10393,8 +10468,42 @@ mod experimental_and_revert_route_tests {
     }
 
     #[tokio::test]
-    async fn get_vcs_info_returns_501() {
-        assert_not_implemented(get_vcs_info().await, "vcs").await;
+    async fn get_vcs_info_reports_git_branch() {
+        let dir = std::env::temp_dir().join(format!("ocr-vcs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let status = std::process::Command::new("git")
+            .arg("init")
+            .arg("-b")
+            .arg("main")
+            .arg(&dir)
+            .status()
+            .expect("run git init");
+        assert!(status.success());
+
+        let Json(info) = get_vcs_info(QueryParams(PathQuery {
+            directory: Some(dir.to_string_lossy().to_string()),
+        }))
+        .await;
+        assert_eq!(info.provider.as_deref(), Some("git"));
+        assert_eq!(info.branch.current.as_deref(), Some("main"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_vcs_info_is_empty_outside_a_git_repo() {
+        let dir = std::env::temp_dir().join(format!("ocr-novcs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let Json(info) = get_vcs_info(QueryParams(PathQuery {
+            directory: Some(dir.to_string_lossy().to_string()),
+        }))
+        .await;
+        assert!(info.provider.is_none());
+        assert!(info.branch.current.is_none());
+        assert!(info.branch.default.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // 以下、R2 で追加した固定値ハンドラの 501 化検証。
@@ -10470,7 +10579,7 @@ mod experimental_and_revert_route_tests {
     #[tokio::test]
     async fn not_implemented_message_distinguishes_generic_and_experimental() {
         // 一般ルートは "Experimental endpoint" と誤表示しない。
-        let generic = get_vcs_info().await;
+        let generic = get_doc().await;
         assert_eq!(generic.status(), StatusCode::NOT_IMPLEMENTED);
         let bytes = axum::body::to_bytes(generic.into_body(), usize::MAX)
             .await
@@ -10480,7 +10589,7 @@ mod experimental_and_revert_route_tests {
             value["error"]["message"]
                 .as_str()
                 .expect("message should be a string"),
-            "Endpoint `vcs` is not implemented in the Rust server."
+            "Endpoint `doc` is not implemented in the Rust server."
         );
         assert_eq!(value["error"]["type"], "not_implemented");
 
