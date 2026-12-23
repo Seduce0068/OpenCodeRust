@@ -775,6 +775,8 @@ impl McpOAuthManager {
             }
             // Token exchange and configuration failures are terminal for this
             // flow; release Pending and expose only a fixed message.
+            self.discard_failed_oauth_flow(&oauth_client, state, server_name)
+                .await;
             self.fail_pending_oauth(server_name, &managed).await;
             return Err(McpOAuthError::OAuthFailed(
                 "OAuth token exchange failed".to_string(),
@@ -783,6 +785,8 @@ impl McpOAuthManager {
 
         // Only mark authorized once real tokens are stored.
         if !oauth_client.has_stored_tokens().await {
+            self.discard_failed_oauth_flow(&oauth_client, state, server_name)
+                .await;
             self.fail_pending_oauth(server_name, &managed).await;
             return Err(McpOAuthError::OAuthFailed(
                 "token exchange did not store credentials".to_string(),
@@ -1022,6 +1026,23 @@ impl McpOAuthManager {
     /// order as `start_oauth`: `oauth_states` is released before `statuses` is
     /// taken, so the two are never held at the same time. Only fixed messages
     /// are persisted; no exchange error text, URL or path is stored.
+    /// Best-effort removal of the low-level PKCE/CSRF record for a terminal
+    /// flow. The high-level guard is released separately by
+    /// [`Self::fail_pending_oauth`].
+    async fn discard_failed_oauth_flow(
+        &self,
+        oauth_client: &RealOAuthManager,
+        state: &str,
+        server_name: &str,
+    ) {
+        if oauth_client.discard_pending_flow(state).await.is_err() {
+            tracing::warn!(
+                server = %server_name,
+                "failed to discard pending OAuth flow"
+            );
+        }
+    }
+
     async fn fail_pending_oauth(&self, server_name: &str, managed: &ManagedServer) {
         self.oauth_states.write().await.remove(server_name);
 
