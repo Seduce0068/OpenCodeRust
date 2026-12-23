@@ -6669,17 +6669,21 @@ mod wellknown_permissions_tests {
         assert_eq!(ids.len(), 2);
         assert_eq!(
             ids.get("cli"),
-            Some(&crate::IdentityConfig::Command(crate::IdentityCommandConfig {
-                name: "Local Token".to_string(),
-                command: vec!["tok".to_string(), "print".to_string()],
-            }))
+            Some(&crate::IdentityConfig::Command(
+                crate::IdentityCommandConfig {
+                    name: "Local Token".to_string(),
+                    command: vec!["tok".to_string(), "print".to_string()],
+                }
+            ))
         );
         assert_eq!(
             ids.get("sso"),
-            Some(&crate::IdentityConfig::Command(crate::IdentityCommandConfig {
-                name: "Acme CLI".to_string(),
-                command: vec!["acme-auth".to_string()],
-            }))
+            Some(&crate::IdentityConfig::Command(
+                crate::IdentityCommandConfig {
+                    name: "Acme CLI".to_string(),
+                    command: vec!["acme-auth".to_string()],
+                }
+            ))
         );
 
         // Round-trip through JSON serialization and a fresh ConfigLoader.
