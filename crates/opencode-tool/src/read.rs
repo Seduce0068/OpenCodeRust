@@ -230,7 +230,7 @@ impl Tool for ReadTool {
         if is_image_mime(&mime) || mime == "application/pdf" {
             ctx.do_file_time_read(path_str.clone()).await?;
             ctx.do_lsp_touch_file(path_str.clone(), false).await?;
-            return handle_binary_file(&path, &content, &mime, title);
+            return handle_binary_file(&path, &content, &mime, title, ctx.image_max_base64_bytes());
         }
 
         if is_binary(&content) {
@@ -294,9 +294,21 @@ fn handle_binary_file(
     content: &[u8],
     mime: &str,
     title: String,
+    max_base64_bytes: Option<usize>,
 ) -> Result<ToolResult, ToolError> {
     let base64_content =
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, content);
+    // `media.image.max_base64_bytes` applies to images only; PDFs share the
+    // same encoding path but are not image media.
+    if is_image_mime(mime) {
+        if let Some(limit) = max_base64_bytes {
+            if base64_content.len() > limit {
+                return Err(ToolError::ExecutionError(
+                    "Image too large after base64 encoding".to_string(),
+                ));
+            }
+        }
+    }
     let data_url = format!("data:{};base64,{}", mime, base64_content);
 
     let file_type = if mime.starts_with("image/") {
@@ -715,6 +727,55 @@ mod tests {
     fn is_binary_detects_mostly_non_printable() {
         let bytes: Vec<u8> = (0..100).map(|_| 1u8).collect();
         assert!(is_binary(&bytes));
+    }
+
+    #[test]
+    fn image_base64_respects_media_limit_but_pdf_does_not() {
+        let content = vec![b'x'; 300];
+        let base64_len = content.len().div_ceil(3) * 4;
+
+        let accepted = handle_binary_file(
+            Path::new("a.png"),
+            &content,
+            "image/png",
+            "image".to_string(),
+            Some(base64_len),
+        )
+        .expect("image at the configured limit must be accepted");
+        assert!(accepted.output.contains("data:image/png;base64,"));
+
+        let error = handle_binary_file(
+            Path::new("a.png"),
+            &content,
+            "image/png",
+            "image".to_string(),
+            Some(base64_len - 1),
+        )
+        .expect_err("image beyond the configured limit must be rejected");
+        assert!(matches!(error, ToolError::ExecutionError(_)));
+        assert!(!error.to_string().contains("a.png"));
+
+        // PDF は画像メディアではないため、同じ上限値でも拒否しない。
+        let pdf = handle_binary_file(
+            Path::new("a.pdf"),
+            &content,
+            "application/pdf",
+            "pdf".to_string(),
+            Some(1),
+        )
+        .expect("PDF must not be capped by media.image");
+        assert!(pdf.output.contains("data:application/pdf;base64,"));
+
+        // 上限未設定時は従来どおり無制限（ファイル読み取り上限のみ）。
+        let unset = handle_binary_file(
+            Path::new("a.png"),
+            &content,
+            "image/png",
+            "image".to_string(),
+            None,
+        )
+        .expect("unset limit keeps the previous behavior");
+        assert!(unset.output.contains("data:image/png;base64,"));
     }
 
     #[tokio::test]
