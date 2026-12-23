@@ -10,7 +10,7 @@ tags:
 verified:
   by: dsh
   at: "2026-11-19T07:33:31+09:00"
-updated: "2026-12-24T02:06:42+09:00"
+updated: "2026-12-24T02:54:18+09:00"
 ---
 
 ## 文書の位置付け
@@ -129,6 +129,7 @@ protocol version の拒否を返した場合に `"2025-11-25"` へフォール�
 `mcp.tools.changed` を発行する。`notifications/resources/list_changed` と
 `notifications/prompts/list_changed` は debug ログのみで、再ロード／
 イベント発行は未実装（capability も `tools.listChanged` のみを宣言）。
+`resources/list` の取得メソッド自体は実装済み (#53)。
 未マッピングのキーも parse を失敗させない。
 
 ### upstream 新規キーとキー名ズレ (2026-11-18, P-06)
@@ -141,13 +142,13 @@ MAPPING baseline (`941e71d`) とは異なる checkout である点に注意。
 | upstream キー | upstream 型 | Rust 側の状況 |
 | --- | --- | --- |
 | `timezone` (`:55`) | `String?` | 追加済み (`Option<String>`) |
-| `policies` (`:61`) | `ConfigPolicy.Info[]` | 未対応 (破棄) |
-| `worktree` (`:109`) | `ConfigWorktree.Info` | 未対応 (破棄) |
+| `policies` (`:61`) | `ConfigPolicy.Info[]` | 受理済み (`Config.policies`) |
+| `worktree` (`:109`) | `ConfigWorktree.Info` | 受理済み (`Config.worktree`) |
 | `update` (`:39`) | 3 リテラル | 未対応 (`autoupdate` 不一致) |
 | `commands` (`:94`) | `Record<String, Cmd.Info>` | 未対応 (alias せず) |
 | `plugins` (`:106`) | string / object[] | 未対応 (`plugin: ExplicitStringList`) |
 
-`timezone` 以外はすべて未知キーとして warn のうえ破棄される。`plugins` の
+`update` / `commands` / `plugins` は未知キーとして warn のうえ破棄される。
 object 要素は `{package: String, options?: Record<String, unknown>}`、
 `update` の 3 リテラルは `disable` / `notify` / `auto` である。
 
@@ -164,8 +165,9 @@ object 要素は `{package: String, options?: Record<String, unknown>}`、
 `integration.connect` / `integration.use` / `mcp.use` / `skill.use` /
 `plugin.use`、`effect` は `allow` / `deny`) と、legacy resource 変換を伴う。
 Rust の `permissions` (tool permission rules) とは意味が異なるため流用しない。
-`worktree` は `{directory: String}` (非空・trim) のみ。両者は構造を確認済みだが
-runtime 配線は本タスクの scope 外のため、フィールド追加は行わず未対応とする。
+`worktree` は `{directory: String}` (非空・trim) のみ。両者は 2026-12-24 に
+`Config.policies` / `Config.worktree` として受理済み (PR #54 / #51)。
+runtime の適用は未配線である。
 
 alias を見送った理由:
 
