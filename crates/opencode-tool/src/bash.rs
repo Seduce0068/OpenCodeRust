@@ -6,6 +6,7 @@ use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::{timeout, Duration};
 
+#[cfg(test)]
 use crate::truncation::MAX_BYTES as MAX_OUTPUT_BYTES;
 use crate::{Metadata, Tool, ToolContext, ToolError, ToolResult};
 use opencode_plugin::{HookContext, HookEvent};
@@ -188,12 +189,18 @@ struct FlushOnDrop<'a> {
     pending: Vec<u8>,
     output: &'a mut String,
     truncated: &'a mut bool,
+    max_bytes: usize,
 }
 
 impl Drop for FlushOnDrop<'_> {
     fn drop(&mut self) {
         if !self.pending.is_empty() {
-            push_limited_line(&mut self.pending, self.output, self.truncated);
+            push_limited_line(
+                &mut self.pending,
+                self.output,
+                self.truncated,
+                self.max_bytes,
+            );
         }
     }
 }
@@ -214,11 +221,13 @@ async fn read_limited_lines<R: AsyncRead + Unpin>(
     mut reader: R,
     output: &mut String,
     truncated: &mut bool,
+    max_bytes: usize,
 ) -> std::io::Result<()> {
     let mut pending = FlushOnDrop {
         pending: Vec::new(),
         output,
         truncated,
+        max_bytes,
     };
     let mut buf = [0u8; 8192];
 
@@ -228,14 +237,24 @@ async fn read_limited_lines<R: AsyncRead + Unpin>(
             // EOF 経路の flush は従来どおり維持する。push_limited_line が
             // pending を clear() するため、続く Drop ガードは no-op になる。
             if !pending.pending.is_empty() {
-                push_limited_line(&mut pending.pending, pending.output, pending.truncated);
+                push_limited_line(
+                    &mut pending.pending,
+                    pending.output,
+                    pending.truncated,
+                    pending.max_bytes,
+                );
             }
             return Ok(());
         }
         for &byte in &buf[..n] {
             if byte == b'\n' {
-                push_limited_line(&mut pending.pending, pending.output, pending.truncated);
-            } else if pending.pending.len() < MAX_OUTPUT_BYTES {
+                push_limited_line(
+                    &mut pending.pending,
+                    pending.output,
+                    pending.truncated,
+                    pending.max_bytes,
+                );
+            } else if pending.pending.len() < pending.max_bytes {
                 pending.pending.push(byte);
             } else {
                 // 1 行が MAX_OUTPUT_BYTES を超えても行バッファを伸ばさない。
@@ -254,13 +273,18 @@ async fn read_limited_lines<R: AsyncRead + Unpin>(
 /// 終端改行の 1 バイトも予算に含め、加算後の合計が上限を**厳密に超える**
 /// 場合のみ拒否する。これにより、改行を含めてちょうど上限の行は
 /// 丸ごと残り、1 バイトでも多ければ切り捨てられる。
-fn push_limited_line(pending: &mut Vec<u8>, output: &mut String, truncated: &mut bool) {
+fn push_limited_line(
+    pending: &mut Vec<u8>,
+    output: &mut String,
+    truncated: &mut bool,
+    max_bytes: usize,
+) {
     let rendered = String::from_utf8_lossy(pending.as_slice());
     let projected = output
         .len()
         .saturating_add(rendered.len())
         .saturating_add(1); // 終端改行
-    if projected > MAX_OUTPUT_BYTES {
+    if projected > max_bytes {
         *truncated = true;
         pending.clear();
         return;
@@ -446,6 +470,7 @@ impl Tool for BashTool {
         let mut stderr_truncated = false;
 
         let abort_token = ctx.abort.clone();
+        let (_max_lines, max_output_bytes) = ctx.tool_output_limits();
 
         // 両ストリームを同時にドレインする。片方だけを読むと子プロセスが
         // もう片方のパイプへの書き込みでブロックしデッドロックする。
@@ -457,8 +482,18 @@ impl Tool for BashTool {
         // Box::pin で所有し、select! の分岐には &mut で渡す。
         let mut drain = Box::pin(async {
             let (stdout_result, stderr_result) = tokio::join!(
-                read_limited_lines(stdout, &mut stdout_output, &mut stdout_truncated),
-                read_limited_lines(stderr, &mut stderr_output, &mut stderr_truncated),
+                read_limited_lines(
+                    stdout,
+                    &mut stdout_output,
+                    &mut stdout_truncated,
+                    max_output_bytes,
+                ),
+                read_limited_lines(
+                    stderr,
+                    &mut stderr_output,
+                    &mut stderr_truncated,
+                    max_output_bytes,
+                ),
             );
             if let Err(e) = stdout_result {
                 stdout_output.push_str(&format!("Error reading stdout: {e}\n"));
@@ -647,7 +682,7 @@ impl Tool for BashTool {
         if truncated {
             output.push_str(&format!(
                 "\n\n(Output truncated at {} bytes)",
-                MAX_OUTPUT_BYTES
+                max_output_bytes
             ));
         }
 
@@ -1985,7 +2020,7 @@ mod tests {
         let mut output = String::new();
         let mut truncated = false;
 
-        read_limited_lines(&mut reader, &mut output, &mut truncated)
+        read_limited_lines(&mut reader, &mut output, &mut truncated, MAX_OUTPUT_BYTES)
             .await
             .expect("read must succeed");
 
@@ -2001,7 +2036,7 @@ mod tests {
         let mut output = String::new();
         let mut truncated = false;
 
-        read_limited_lines(&mut reader, &mut output, &mut truncated)
+        read_limited_lines(&mut reader, &mut output, &mut truncated, MAX_OUTPUT_BYTES)
             .await
             .expect("read must succeed");
 
@@ -2019,7 +2054,7 @@ mod tests {
         let mut output = String::new();
         let mut truncated = false;
 
-        push_limited_line(&mut pending, &mut output, &mut truncated);
+        push_limited_line(&mut pending, &mut output, &mut truncated, MAX_OUTPUT_BYTES);
 
         assert!(!truncated, "exact-limit line must not be discarded");
         assert_eq!(output.len(), MAX_OUTPUT_BYTES);
@@ -2035,7 +2070,7 @@ mod tests {
         let mut output = String::new();
         let mut truncated = false;
 
-        push_limited_line(&mut pending, &mut output, &mut truncated);
+        push_limited_line(&mut pending, &mut output, &mut truncated, MAX_OUTPUT_BYTES);
 
         assert!(truncated, "one-byte-over-limit line must be rejected");
         assert!(output.is_empty());
@@ -2050,7 +2085,7 @@ mod tests {
         let mut output = String::new();
         let mut truncated = false;
 
-        push_limited_line(&mut pending, &mut output, &mut truncated);
+        push_limited_line(&mut pending, &mut output, &mut truncated, MAX_OUTPUT_BYTES);
 
         assert!(!truncated);
         assert_eq!(output.len(), MAX_OUTPUT_BYTES - 1);
@@ -2062,7 +2097,7 @@ mod tests {
         let mut output = String::new();
         let mut truncated = false;
 
-        push_limited_line(&mut pending, &mut output, &mut truncated);
+        push_limited_line(&mut pending, &mut output, &mut truncated, MAX_OUTPUT_BYTES);
 
         assert!(
             truncated,
@@ -2084,7 +2119,7 @@ mod tests {
         let mut output = String::new();
         let mut truncated = false;
 
-        read_limited_lines(&mut reader, &mut output, &mut truncated)
+        read_limited_lines(&mut reader, &mut output, &mut truncated, MAX_OUTPUT_BYTES)
             .await
             .expect("read must succeed");
 
@@ -2102,5 +2137,51 @@ mod tests {
     #[test]
     fn output_byte_limit_uses_shared_default() {
         assert_eq!(MAX_OUTPUT_BYTES, 50 * 1024);
+    }
+
+    #[tokio::test]
+    async fn read_limited_lines_respects_custom_max_bytes() {
+        let data = b"12345\n67890\nabcde\n";
+        let mut reader = &data[..];
+        let mut output = String::new();
+        let mut truncated = false;
+
+        read_limited_lines(&mut reader, &mut output, &mut truncated, 12)
+            .await
+            .expect("read must succeed");
+
+        assert!(truncated);
+        assert_eq!(output, "12345\n67890\n");
+        assert!(reader.is_empty(), "must drain to EOF");
+    }
+
+    #[tokio::test]
+    async fn bash_tool_respects_tool_output_max_bytes() {
+        use opencode_config::ToolOutputConfig;
+        use std::num::NonZeroU64;
+
+        let dir =
+            std::env::temp_dir().join(format!("opencode-bash-cfg-bytes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tool = BashTool::new();
+        let cfg = ToolOutputConfig {
+            max_lines: None,
+            max_bytes: NonZeroU64::new(16),
+        };
+        let res = tool
+            .execute(
+                serde_json::json!({ "command": "printf '0123456789\\nabcdefghij\\n'", "description": "test tool_output max_bytes" }),
+                context(&dir.to_string_lossy()).with_tool_output(Some(cfg)),
+            )
+            .await
+            .expect("bash tool should succeed");
+
+        assert!(res.truncated);
+        assert!(res.output.contains("0123456789"));
+        assert!(!res.output.contains("abcdefghij"));
+        assert!(res.output.contains("(Output truncated at 16 bytes)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
