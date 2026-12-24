@@ -10,7 +10,7 @@ tags:
 verified:
   by: dsh
   at: "2026-11-19T07:33:31+09:00"
-updated: "2026-12-24T10:32:47+09:00"
+updated: "2026-12-24T10:59:17+09:00"
 ---
 
 ## 文書の位置付け
@@ -282,8 +282,9 @@ snapshot ハッシュ)、provider 側の `enable_experimental` /
 - `GET /command` (#49): `Config.command` を `{name, description?}` で返す。
 - `GET /vcs` (#55): `{ provider, branch: { current?, default? } }` を返す。
 - `GET /vcs/branch` (#61): local / remote ref を名前順で返す。
+- `GET /lsp` (#71): `{ language, active }` の配列を返す。
 
-引き続き 501 を返す主なルート: `/doc`、`/resource`、`/lsp`、`/formatter`、
+引き続き 501 を返す主なルート: `/doc`、`/resource`、`/formatter`、
 `/dispose`、`/experimental/*`、`/global/config`、session 配下の
 `/shell` / `/init` / `/summarize` など。
 
