@@ -1149,6 +1149,72 @@ impl McpClient {
         Ok(self.resources.read().await.clone())
     }
 
+    pub async fn list_prompts(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<ListPromptsResult, McpClientError> {
+        let params = ListPromptsParams {
+            cursor: cursor.map(str::to_string),
+        };
+        let params_value = serde_json::to_value(params)
+            .map_err(|e| McpClientError::ProtocolError(e.to_string()))?;
+
+        let response = self
+            .send_request_with_progress_timeout(
+                "prompts/list",
+                Some(params_value),
+                self.catalog_timeout_ms,
+            )
+            .await?;
+        let result: ListPromptsResult = response
+            .result
+            .ok_or_else(|| {
+                McpClientError::ProtocolError("No result in prompts/list response".into())
+            })
+            .and_then(|r| {
+                serde_json::from_value(r).map_err(|e| {
+                    McpClientError::ProtocolError(format!(
+                        "Failed to parse prompts/list result: {e}"
+                    ))
+                })
+            })?;
+        Ok(result)
+    }
+
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Option<HashMap<String, String>>,
+    ) -> Result<GetPromptResult, McpClientError> {
+        let params = GetPromptParams {
+            name: name.to_string(),
+            arguments,
+        };
+        let params_value = serde_json::to_value(params)
+            .map_err(|e| McpClientError::ProtocolError(e.to_string()))?;
+
+        let response = self
+            .send_request_with_progress_timeout(
+                "prompts/get",
+                Some(params_value),
+                self.catalog_timeout_ms,
+            )
+            .await?;
+        let result: GetPromptResult = response
+            .result
+            .ok_or_else(|| {
+                McpClientError::ProtocolError("No result in prompts/get response".into())
+            })
+            .and_then(|r| {
+                serde_json::from_value(r).map_err(|e| {
+                    McpClientError::ProtocolError(format!(
+                        "Failed to parse prompts/get result: {e}"
+                    ))
+                })
+            })?;
+        Ok(result)
+    }
+
     pub async fn close(&self) -> Result<(), McpClientError> {
         // Set the sticky flag FIRST, then notify_one() (which stores a permit
         // even if no waiter is registered yet). SeqCst + idempotent store makes
