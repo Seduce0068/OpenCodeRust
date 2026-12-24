@@ -1614,6 +1614,25 @@ impl McpClientRegistry {
         result
     }
 
+    /// Prompts exposed by every connected server, sorted by server name.
+    ///
+    /// A server that cannot list prompts is logged and skipped so one failure
+    /// cannot hide the others.
+    pub async fn list_prompts(&self) -> Vec<(String, Vec<Prompt>)> {
+        let mut result = Vec::new();
+        for (name, client) in self.list().await {
+            match client.prompts().await {
+                Ok(prompts) => result.push((name, prompts)),
+                Err(_) => {
+                    // Error text may contain URLs or paths; log a fixed message.
+                    self.log_event(&name, "Prompt listing failed").await;
+                }
+            }
+        }
+        result.sort_by(|a, b| a.0.cmp(&b.0));
+        result
+    }
+
     pub fn tool_registry(&self) -> Arc<McpToolRegistry> {
         self.tool_registry.clone()
     }
@@ -2945,6 +2964,77 @@ mod tests {
             .await
             .iter()
             .any(|line| line.contains("Resource listing failed")));
+    }
+
+    #[tokio::test]
+    async fn registry_lists_prompts_per_server_and_skips_failures() {
+        let registry = McpClientRegistry::new();
+
+        let healthy = Arc::new(McpClient::new(
+            "healthy".to_string(),
+            registry.tool_registry(),
+        ));
+        {
+            let mut guard = healthy.transport.lock().await;
+            *guard = Some(Arc::new(ResourceTransport::new(vec![resource_response(
+                1,
+                serde_json::json!([{ "uri": "file:///a", "name": "a" }]),
+                None,
+            )])));
+        }
+        // ResourceTransport only answers one JSON-RPC id; prompt listing needs
+        // a second response queued on the same mock transport.
+        let healthy_prompt_transport =
+            Arc::new(ResourceTransport::new(vec![JsonRpcMessage::Response(
+                JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: 1,
+                    result: Some(serde_json::json!({
+                        "prompts": [{ "name": "review", "description": "review prompt" }],
+                        "nextCursor": null
+                    })),
+                    error: None,
+                },
+            )]));
+        // Use a fresh transport instead of reusing the resource one.
+        let healthy = Arc::new(McpClient::new(
+            "healthy".to_string(),
+            registry.tool_registry(),
+        ));
+        {
+            let mut guard = healthy.transport.lock().await;
+            *guard = Some(healthy_prompt_transport.clone());
+        }
+
+        let failing = Arc::new(
+            McpClient::new("failing".to_string(), registry.tool_registry()).with_timeouts(
+                McpTimeouts {
+                    startup_ms: 20,
+                    catalog_ms: 20,
+                    execution_ms: 20,
+                },
+            ),
+        );
+        {
+            let mut guard = failing.transport.lock().await;
+            *guard = Some(Arc::new(HangingTransport));
+        }
+
+        {
+            let mut clients = registry.clients.write().await;
+            clients.insert("healthy".to_string(), healthy);
+            clients.insert("failing".to_string(), failing);
+        }
+
+        let listed = registry.list_prompts().await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "healthy");
+        assert_eq!(listed[0].1[0].name, "review");
+        assert!(registry
+            .get_logs("failing")
+            .await
+            .iter()
+            .any(|line| line.contains("Prompt listing failed")));
     }
 
     /// Transport with no id routing: `receive()` returns a response for the
