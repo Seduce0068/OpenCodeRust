@@ -10,7 +10,7 @@ tags:
 verified:
   by: dsh
   at: "2026-11-19T07:33:31+09:00"
-updated: "2026-12-24T03:12:58+09:00"
+updated: "2026-12-24T10:32:47+09:00"
 ---
 
 ## 文書の位置付け
@@ -100,7 +100,8 @@ v1 `opencode/src` の subsystem (`agent`、`session`、`tool`、`permission`、
 
 `snapshots` は `Config.snapshots` (`Option<bool>`) として受理する。legacy 名の
 `snapshot` も serde alias で受理し、書き出しは upstream ネイティブの
-`snapshots` へ揃える。runtime の snapshot 取得・revert 側の消費は未配線である。
+`snapshots` へ揃える。per-step snapshot metadata の生成側は配線済み (#66)。
+`summary::compute_diff` / revert が読む metadata を生成する。
 
 `providers` は `package` / `settings` / `headers` / `compatibility` を
 `provider` の `npm` / `base_url` / `api_key` / `options` へ変換する。
@@ -128,8 +129,9 @@ protocol version の拒否を返した場合に `"2025-11-25"` へフォール�
 `notifications/tools/list_changed` を受信すると tools を再ロードし
 `mcp.tools.changed` を発行する。`notifications/resources/list_changed` は
 resource キャッシュを無効化し、次回参照時に `resources/list` を再取得する
-(#53, #59)。`notifications/prompts/list_changed` は debug ログのみで、
-再ロード／イベント発行は未実装（capability も `tools.listChanged` のみを宣言）。
+(#53, #59)。`notifications/prompts/list_changed` も prompt キャッシュを
+無効化し、次回参照時に `prompts/list` を再取得する (#69)。
+capability は `tools.listChanged` のみを宣言する。
 未マッピングのキーも parse を失敗させない。
 
 ### upstream 新規キーとキー名ズレ (2026-11-18, P-06)
@@ -161,10 +163,9 @@ object 要素は `{package: String, options?: Record<String, unknown>}`、
 `known_config_keys()` にも登録した。runtime 消費箇所は現時点で 0 件。
 
 `policies` は同 checkout でトップレベルへ昇格しており、要素は
-`{action, resource, effect}` (`action` は `provider.use` / `tool.use` /
-`integration.connect` / `integration.use` / `mcp.use` / `skill.use` /
-`plugin.use`、`effect` は `allow` / `deny`) と、legacy resource 変換を伴う。
-Rust の `permissions` (tool permission rules) とは意味が異なるため流用しない。
+`{action, resource, effect}` と legacy `integration.use` 接頭辞の正規化
+(PR #54 / #58) を伴う。Rust の `permissions` (tool permission rules) とは
+意味が異なるため流用しない。
 `worktree` は `{directory: String}` (非空・trim) のみ。両者は 2026-12-24 に
 `Config.policies` / `Config.worktree` として受理済み (PR #54 / #51)。
 `integration.use` の legacy resource 接頭辞 (`mcp:` / `skill:` / `plugin:`) は
@@ -280,6 +281,7 @@ snapshot ハッシュ)、provider 側の `enable_experimental` /
 - `GET /skill` (#46): プロジェクトルート配下の skill を `{name, description}` で返す。
 - `GET /command` (#49): `Config.command` を `{name, description?}` で返す。
 - `GET /vcs` (#55): `{ provider, branch: { current?, default? } }` を返す。
+- `GET /vcs/branch` (#61): local / remote ref を名前順で返す。
 
 引き続き 501 を返す主なルート: `/doc`、`/resource`、`/lsp`、`/formatter`、
 `/dispose`、`/experimental/*`、`/global/config`、session 配下の
