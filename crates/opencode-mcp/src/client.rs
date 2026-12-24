@@ -215,6 +215,10 @@ pub struct McpClient {
     resources: RwLock<Vec<Resource>>,
     resources_loaded: AtomicBool,
     resources_changed: AtomicBool,
+    /// Cached `prompts/list` pages, refreshed after a list-changed signal.
+    prompts: RwLock<Vec<Prompt>>,
+    prompts_loaded: AtomicBool,
+    prompts_changed: AtomicBool,
     /// Signaled by `close()` before it tears down the transport. Every in-flight
     /// `receive()` wait selects on this notification so shutdown can wake it
     /// instead of deadlocking on transport-internal locks (SIG-01).
@@ -247,6 +251,9 @@ impl McpClient {
             resources: RwLock::new(Vec::new()),
             resources_loaded: AtomicBool::new(false),
             resources_changed: AtomicBool::new(false),
+            prompts: RwLock::new(Vec::new()),
+            prompts_loaded: AtomicBool::new(false),
+            prompts_changed: AtomicBool::new(false),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
         }
@@ -928,10 +935,11 @@ impl McpClient {
                 self.resources_changed.store(true, Ordering::SeqCst);
             }
             "notifications/prompts/list_changed" => {
-                tracing::debug!(
+                tracing::info!(
                     server = %self.server_name,
-                    "MCP server prompts changed (not yet handled)"
+                    "MCP server prompts changed, flagging for reload"
                 );
+                self.prompts_changed.store(true, Ordering::SeqCst);
             }
             other => {
                 tracing::debug!(
@@ -1147,6 +1155,110 @@ impl McpClient {
     pub async fn resources(&self) -> Result<Vec<Resource>, McpClientError> {
         self.refresh_resources_if_needed().await?;
         Ok(self.resources.read().await.clone())
+    }
+
+    pub async fn list_prompts(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<ListPromptsResult, McpClientError> {
+        let params = ListPromptsParams {
+            cursor: cursor.map(str::to_string),
+        };
+        let params_value = serde_json::to_value(params)
+            .map_err(|e| McpClientError::ProtocolError(e.to_string()))?;
+
+        let response = self
+            .send_request_with_progress_timeout(
+                "prompts/list",
+                Some(params_value),
+                self.catalog_timeout_ms,
+            )
+            .await?;
+        let result: ListPromptsResult = response
+            .result
+            .ok_or_else(|| {
+                McpClientError::ProtocolError("No result in prompts/list response".into())
+            })
+            .and_then(|r| {
+                serde_json::from_value(r).map_err(|e| {
+                    McpClientError::ProtocolError(format!(
+                        "Failed to parse prompts/list result: {e}"
+                    ))
+                })
+            })?;
+        Ok(result)
+    }
+
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Option<HashMap<String, String>>,
+    ) -> Result<GetPromptResult, McpClientError> {
+        let params = GetPromptParams {
+            name: name.to_string(),
+            arguments,
+        };
+        let params_value = serde_json::to_value(params)
+            .map_err(|e| McpClientError::ProtocolError(e.to_string()))?;
+
+        let response = self
+            .send_request_with_progress_timeout(
+                "prompts/get",
+                Some(params_value),
+                self.catalog_timeout_ms,
+            )
+            .await?;
+        let result: GetPromptResult = response
+            .result
+            .ok_or_else(|| {
+                McpClientError::ProtocolError("No result in prompts/get response".into())
+            })
+            .and_then(|r| {
+                serde_json::from_value(r).map_err(|e| {
+                    McpClientError::ProtocolError(format!(
+                        "Failed to parse prompts/get result: {e}"
+                    ))
+                })
+            })?;
+        Ok(result)
+    }
+
+    async fn load_prompts(&self) -> Result<(), McpClientError> {
+        let mut prompts = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: Vec<String> = Vec::new();
+        loop {
+            let page = self.list_prompts(cursor.as_deref()).await?;
+            prompts.extend(page.prompts);
+            match page.next_cursor.filter(|next| !next.is_empty()) {
+                Some(next) if !seen_cursors.contains(&next) => {
+                    seen_cursors.push(next.clone());
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        *self.prompts.write().await = prompts;
+        self.prompts_loaded.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub async fn refresh_prompts_if_needed(&self) -> Result<(), McpClientError> {
+        let needs_refresh = !self.prompts_loaded.load(Ordering::SeqCst)
+            || self.prompts_changed.swap(false, Ordering::SeqCst);
+        if !needs_refresh {
+            return Ok(());
+        }
+        if let Err(error) = self.load_prompts().await {
+            self.prompts_changed.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub async fn prompts(&self) -> Result<Vec<Prompt>, McpClientError> {
+        self.refresh_prompts_if_needed().await?;
+        Ok(self.prompts.read().await.clone())
     }
 
     pub async fn close(&self) -> Result<(), McpClientError> {
