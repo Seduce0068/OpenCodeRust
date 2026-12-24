@@ -7126,8 +7126,19 @@ async fn get_global_config(State(_state): State<Arc<ServerState>>) -> Response {
     not_implemented("global config")
 }
 
-async fn dispose_all() -> Response {
-    not_implemented("dispose")
+async fn dispose_all(State(state): State<Arc<ServerState>>) -> Json<serde_json::Value> {
+    let mut sessions = state.sessions.lock().await;
+    let ids: Vec<String> = sessions
+        .list()
+        .iter()
+        .map(|session| session.id.clone())
+        .collect();
+    for id in ids {
+        sessions.delete(&id);
+    }
+    drop(sessions);
+    persist_sessions_if_enabled(&state).await;
+    Json(serde_json::json!({ "disposed": true }))
 }
 
 fn experimental_routes() -> Router<Arc<ServerState>> {
@@ -10521,8 +10532,17 @@ mod experimental_and_revert_route_tests {
     }
 
     #[tokio::test]
-    async fn dispose_all_returns_501() {
-        assert_not_implemented(dispose_all().await, "dispose").await;
+    async fn dispose_all_clears_sessions() {
+        let state = Arc::new(ServerState::new());
+        {
+            let mut sessions = state.sessions.lock().await;
+            sessions.create("default", ".");
+            assert!(!sessions.list().is_empty());
+        }
+        let Json(value) = dispose_all(State(state.clone())).await;
+        assert_eq!(value["disposed"], serde_json::json!(true));
+        let sessions = state.sessions.lock().await;
+        assert!(sessions.list().is_empty());
     }
 
     #[tokio::test]
