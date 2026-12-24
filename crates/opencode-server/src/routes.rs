@@ -7947,8 +7947,35 @@ async fn get_lsp_status() -> Response {
     not_implemented("lsp status")
 }
 
-async fn get_formatter_status() -> Response {
-    not_implemented("formatter status")
+#[derive(Debug, Serialize)]
+pub struct FormatterStatusInfo {
+    pub name: String,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+}
+
+fn formatter_status_from(
+    config: Option<&opencode_config::FormatterConfig>,
+) -> Vec<FormatterStatusInfo> {
+    match config {
+        Some(opencode_config::FormatterConfig::Enabled(entries)) => entries
+            .iter()
+            .map(|(name, entry)| FormatterStatusInfo {
+                name: name.clone(),
+                enabled: entry.disabled != Some(true),
+                extensions: entry.extensions.clone(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+async fn get_formatter_status(
+    State(state): State<Arc<ServerState>>,
+) -> Json<Vec<FormatterStatusInfo>> {
+    let config = state.config.read().await;
+    Json(formatter_status_from(config.formatter.as_ref()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -10504,8 +10531,52 @@ mod experimental_and_revert_route_tests {
     }
 
     #[tokio::test]
-    async fn get_formatter_status_returns_501() {
-        assert_not_implemented(get_formatter_status().await, "formatter status").await;
+    async fn get_formatter_status_returns_entries_from_config() {
+        let state = Arc::new(ServerState::new());
+        {
+            let mut config = state.config.write().await;
+            let mut entries = std::collections::HashMap::new();
+            entries.insert(
+                "rustfmt".to_string(),
+                opencode_config::FormatterEntry {
+                    command: vec!["rustfmt".to_string()],
+                    extensions: vec!["rs".to_string()],
+                    ..Default::default()
+                },
+            );
+            entries.insert(
+                "disabled-fmt".to_string(),
+                opencode_config::FormatterEntry {
+                    disabled: Some(true),
+                    ..Default::default()
+                },
+            );
+            config.formatter = Some(opencode_config::FormatterConfig::Enabled(entries));
+        }
+
+        let Json(statuses) = get_formatter_status(State(state)).await;
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.iter().any(|status| status.name == "rustfmt"
+            && status.enabled
+            && status.extensions == ["rs"]));
+        assert!(statuses
+            .iter()
+            .any(|status| status.name == "disabled-fmt" && !status.enabled));
+    }
+
+    #[tokio::test]
+    async fn get_formatter_status_returns_empty_when_unset_or_disabled() {
+        let state = Arc::new(ServerState::new());
+        assert!(get_formatter_status(State(state.clone()))
+            .await
+            .0
+            .is_empty());
+
+        {
+            let mut config = state.config.write().await;
+            config.formatter = Some(opencode_config::FormatterConfig::Disabled(false));
+        }
+        assert!(get_formatter_status(State(state)).await.0.is_empty());
     }
 
     #[tokio::test]
