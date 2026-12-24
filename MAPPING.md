@@ -10,7 +10,7 @@ tags:
 verified:
   by: dsh
   at: "2026-11-19T07:33:31+09:00"
-updated: "2026-12-24T12:43:29+09:00"
+updated: "2026-12-24T12:44:20+09:00"
 ---
 
 ## 文書の位置付け
@@ -284,6 +284,7 @@ snapshot ハッシュ)、provider 側の `enable_experimental` /
 - `GET /vcs/branch` (#61): local / remote ref を名前順で返す。
 - `GET /formatter` (#74): `{ name, enabled, extensions }` の配列を返す。
 - `GET /lsp` (#71): `{ language, active }` の配列を返す。
+- `GET /resource` (#84): MCP resource 一覧を `{ server, uri, name, title?, description?, mimeType? }` で返す。
 
 引き続き 501 を返す主なルート: `/doc`、`/resource`、
 `/dispose`、`/experimental/*`、`/global/config`、session 配下の
