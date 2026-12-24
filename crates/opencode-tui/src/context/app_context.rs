@@ -1004,6 +1004,36 @@ mod tests {
     }
 
     #[test]
+    fn apply_ui_config_applies_scroll_speed() {
+        let config = opencode_config::Config {
+            tui: Some(opencode_config::TuiConfig {
+                scroll_speed: Some(1.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let context = AppContext::new_with_config(&config);
+
+        assert_eq!(*context.scroll_speed.read(), Some(1.5));
+    }
+
+    #[test]
+    fn apply_ui_config_ignores_invalid_scroll_speed() {
+        for speed in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let context = AppContext::new();
+            context.apply_ui_config(&opencode_config::Config {
+                tui: Some(opencode_config::TuiConfig {
+                    scroll_speed: Some(speed),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+
+            assert_eq!(*context.scroll_speed.read(), None, "speed={speed}");
+        }
+    }
+
+    #[test]
     fn apply_ui_config_keeps_defaults_when_unset() {
         let context = AppContext::new();
         let initial_theme = context.current_theme_name();

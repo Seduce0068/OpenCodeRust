@@ -1014,13 +1014,19 @@ impl SessionView {
     }
 
     fn scroll_step_lines(&self, base: usize) -> usize {
+        const MIN_SCROLL_SPEED: f64 = 0.001;
+        const MAX_SCROLL_SPEED: f64 = 100.0;
+
         let speed = self
             .context
             .scroll_speed
             .read()
-            .map(|value| value.max(0.001) as usize)
-            .unwrap_or(1);
-        (base * speed).max(1)
+            .as_ref()
+            .copied()
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(MIN_SCROLL_SPEED, MAX_SCROLL_SPEED))
+            .unwrap_or(1.0);
+        ((base as f64) * speed).round().max(1.0) as usize
     }
 
     pub fn scroll_page_up(&mut self) {
@@ -1509,6 +1515,46 @@ fn mcp_status_footer_label(
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+
+    fn scroll_step_with_speed(speed: Option<f64>) -> usize {
+        let context = Arc::new(AppContext::new());
+        *context.scroll_speed.write() = speed;
+        let view = SessionView::new(context, "ses_scroll_speed".to_string());
+        view.scroll_step_lines(MOUSE_SCROLL_LINES)
+    }
+
+    #[test]
+    fn scroll_step_lines_scales_fractional_speeds_without_truncating() {
+        // 3 * 0.5 = 1.5 -> 2, 3 * 1.5 = 4.5 -> 5（先に整数へ切り捨てない）。
+        assert_eq!(scroll_step_with_speed(Some(0.5)), 2);
+        assert_eq!(scroll_step_with_speed(Some(1.5)), 5);
+    }
+
+    #[test]
+    fn scroll_step_lines_applies_integer_speed() {
+        assert_eq!(scroll_step_with_speed(Some(2.0)), 6);
+    }
+
+    #[test]
+    fn scroll_step_lines_clamps_extreme_speeds() {
+        assert_eq!(scroll_step_with_speed(Some(1e20)), MOUSE_SCROLL_LINES * 100);
+        assert_eq!(scroll_step_with_speed(Some(0.0)), 1);
+        assert_eq!(scroll_step_with_speed(Some(-10.0)), 1);
+    }
+
+    #[test]
+    fn scroll_step_lines_falls_back_for_non_finite_speed() {
+        assert_eq!(scroll_step_with_speed(Some(f64::NAN)), MOUSE_SCROLL_LINES);
+        assert_eq!(
+            scroll_step_with_speed(Some(f64::INFINITY)),
+            MOUSE_SCROLL_LINES
+        );
+        assert_eq!(
+            scroll_step_with_speed(Some(f64::NEG_INFINITY)),
+            MOUSE_SCROLL_LINES
+        );
+        assert_eq!(scroll_step_with_speed(None), MOUSE_SCROLL_LINES);
+    }
 
     #[test]
     fn is_gutter_span_detects_borders() {
