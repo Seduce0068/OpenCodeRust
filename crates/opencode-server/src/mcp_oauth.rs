@@ -837,6 +837,11 @@ impl McpOAuthManager {
         )
     }
 
+    /// Expose the underlying MCP client registry for read-only aggregation.
+    pub fn client_registry(&self) -> Arc<McpClientRegistry> {
+        self.clients.clone()
+    }
+
     pub async fn list_servers(&self) -> Vec<McpServerInfo> {
         let servers = self.servers.read().await.clone();
         let statuses = self.statuses.read().await.clone();

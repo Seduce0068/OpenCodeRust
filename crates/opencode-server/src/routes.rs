@@ -7363,13 +7363,43 @@ async fn reset_worktree() -> Result<Json<bool>> {
 
 #[derive(Debug, Serialize)]
 pub struct ResourceInfo {
-    pub uri: String,
+    pub uri: Option<String>,
     pub name: String,
     pub description: Option<String>,
 }
 
-async fn list_resources() -> Response {
-    not_implemented("resource")
+#[derive(Debug, Serialize)]
+pub struct McpResourceInfo {
+    pub server: String,
+    pub uri: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+async fn list_resources(State(state): State<Arc<ServerState>>) -> Json<Vec<McpResourceInfo>> {
+    let manager = get_mcp_oauth_manager(&state);
+    let registry = manager.client_registry();
+    let listed = registry.list_resources().await;
+    Json(
+        listed
+            .into_iter()
+            .flat_map(|(server, resources)| {
+                resources.into_iter().map(move |resource| McpResourceInfo {
+                    server: server.clone(),
+                    uri: resource.uri,
+                    name: resource.name,
+                    title: resource.title,
+                    description: resource.description,
+                    mime_type: resource.mime_type,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// `/health` と `/global/health` が共有するレスポンススキーマ。
@@ -10543,8 +10573,10 @@ mod experimental_and_revert_route_tests {
     }
 
     #[tokio::test]
-    async fn list_resources_returns_501() {
-        assert_not_implemented(list_resources().await, "resource").await;
+    async fn list_resources_returns_empty_without_registry() {
+        let state = Arc::new(ServerState::new());
+        let Json(resources) = list_resources(State(state)).await;
+        assert!(resources.is_empty());
     }
 
     #[tokio::test]
