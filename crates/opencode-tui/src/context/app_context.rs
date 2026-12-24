@@ -105,6 +105,7 @@ pub struct AppContext {
     pub current_variant: RwLock<Option<String>>,
     pub directory: RwLock<String>,
     pub show_sidebar: RwLock<bool>,
+    pub scroll_speed: RwLock<Option<f64>>,
     pub show_header: RwLock<bool>,
     pub show_scrollbar: RwLock<bool>,
     pub tips_hidden: RwLock<bool>,
@@ -154,6 +155,7 @@ impl AppContext {
             current_variant: RwLock::new(None),
             directory: RwLock::new(String::new()),
             show_sidebar: RwLock::new(true),
+            scroll_speed: RwLock::new(None),
             show_header: RwLock::new(ui_kv.get_bool("header_visible", true)),
             show_scrollbar: RwLock::new(ui_kv.get_bool("scrollbar_visible", false)),
             tips_hidden: RwLock::new(ui_kv.get_bool("tips_hidden", false)),
@@ -328,7 +330,13 @@ impl AppContext {
             *self.show_sidebar.write() = sidebar;
         }
         // tui.mode / scroll_speed / scroll_acceleration / diff_style は
-        // AppContext に対応フィールドが無いためマッピングしない。
+        // AppContext に対応フィールドが無いためマッピングしない。ただし
+        // scroll_speed は SessionView のスクロール量へ反映する。
+        if let Some(speed) = config.tui.as_ref().and_then(|tui| tui.scroll_speed) {
+            if speed.is_finite() && speed > 0.0 {
+                self.scroll_speed.write().replace(speed);
+            }
+        }
 
         if let Some(agent) = config
             .default_agent
@@ -993,6 +1001,36 @@ mod tests {
 
         assert_eq!(context.current_theme_name(), "opencode@light");
         assert!(!*context.show_sidebar.read());
+    }
+
+    #[test]
+    fn apply_ui_config_applies_scroll_speed() {
+        let config = opencode_config::Config {
+            tui: Some(opencode_config::TuiConfig {
+                scroll_speed: Some(1.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let context = AppContext::new_with_config(&config);
+
+        assert_eq!(*context.scroll_speed.read(), Some(1.5));
+    }
+
+    #[test]
+    fn apply_ui_config_ignores_invalid_scroll_speed() {
+        for speed in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let context = AppContext::new();
+            context.apply_ui_config(&opencode_config::Config {
+                tui: Some(opencode_config::TuiConfig {
+                    scroll_speed: Some(speed),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+
+            assert_eq!(*context.scroll_speed.read(), None, "speed={speed}");
+        }
     }
 
     #[test]
