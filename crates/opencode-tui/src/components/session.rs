@@ -1004,11 +1004,23 @@ impl SessionView {
     }
 
     pub fn scroll_up_mouse(&mut self) {
-        self.scroll_up_by(MOUSE_SCROLL_LINES);
+        let lines = self.scroll_step_lines(MOUSE_SCROLL_LINES);
+        self.scroll_up_by(lines);
     }
 
     pub fn scroll_down_mouse(&mut self) {
-        self.scroll_down_by(MOUSE_SCROLL_LINES);
+        let lines = self.scroll_step_lines(MOUSE_SCROLL_LINES);
+        self.scroll_down_by(lines);
+    }
+
+    fn scroll_step_lines(&self, base: usize) -> usize {
+        let speed = self
+            .context
+            .scroll_speed
+            .read()
+            .map(|value| value.max(0.001) as usize)
+            .unwrap_or(1);
+        (base * speed).max(1)
     }
 
     pub fn scroll_page_up(&mut self) {

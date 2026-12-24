@@ -105,6 +105,7 @@ pub struct AppContext {
     pub current_variant: RwLock<Option<String>>,
     pub directory: RwLock<String>,
     pub show_sidebar: RwLock<bool>,
+    pub scroll_speed: RwLock<Option<f64>>,
     pub show_header: RwLock<bool>,
     pub show_scrollbar: RwLock<bool>,
     pub tips_hidden: RwLock<bool>,
@@ -154,6 +155,7 @@ impl AppContext {
             current_variant: RwLock::new(None),
             directory: RwLock::new(String::new()),
             show_sidebar: RwLock::new(true),
+            scroll_speed: RwLock::new(None),
             show_header: RwLock::new(ui_kv.get_bool("header_visible", true)),
             show_scrollbar: RwLock::new(ui_kv.get_bool("scrollbar_visible", false)),
             tips_hidden: RwLock::new(ui_kv.get_bool("tips_hidden", false)),
@@ -328,7 +330,13 @@ impl AppContext {
             *self.show_sidebar.write() = sidebar;
         }
         // tui.mode / scroll_speed / scroll_acceleration / diff_style は
-        // AppContext に対応フィールドが無いためマッピングしない。
+        // AppContext に対応フィールドが無いためマッピングしない。ただし
+        // scroll_speed は SessionView のスクロール量へ反映する。
+        if let Some(speed) = config.tui.as_ref().and_then(|tui| tui.scroll_speed) {
+            if speed.is_finite() && speed > 0.0 {
+                self.scroll_speed.write().replace(speed);
+            }
+        }
 
         if let Some(agent) = config
             .default_agent
