@@ -7943,8 +7943,49 @@ async fn list_skills() -> Json<Vec<SkillInfo>> {
     Json(skill_infos_at(&base))
 }
 
-async fn get_lsp_status() -> Response {
-    not_implemented("lsp status")
+#[derive(Debug, Serialize)]
+pub struct LspStatusInfo {
+    pub language: String,
+    pub active: bool,
+}
+
+async fn get_lsp_status() -> Json<Vec<LspStatusInfo>> {
+    // The server does not hold an LspClientRegistry, so the only meaningful
+    // static information is the language mapping shared with the LSP tool.
+    let languages = [
+        "rust",
+        "typescript",
+        "typescriptreact",
+        "javascript",
+        "javascriptreact",
+        "python",
+        "go",
+        "java",
+        "c",
+        "cpp",
+        "ruby",
+        "php",
+        "swift",
+        "kotlin",
+        "scala",
+        "lua",
+        "json",
+        "yaml",
+        "toml",
+        "markdown",
+        "html",
+        "css",
+        "scss",
+    ];
+    Json(
+        languages
+            .iter()
+            .map(|language| LspStatusInfo {
+                language: (*language).to_string(),
+                active: false,
+            })
+            .collect(),
+    )
 }
 
 async fn get_formatter_status() -> Response {
@@ -10499,8 +10540,12 @@ mod experimental_and_revert_route_tests {
     }
 
     #[tokio::test]
-    async fn get_lsp_status_returns_501() {
-        assert_not_implemented(get_lsp_status().await, "lsp status").await;
+    async fn get_lsp_status_returns_language_entries() {
+        let Json(statuses) = get_lsp_status().await;
+        assert!(statuses
+            .iter()
+            .any(|status| status.language == "rust" && !status.active));
+        assert!(statuses.iter().all(|status| !status.language.is_empty()));
     }
 
     #[tokio::test]
