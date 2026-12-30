@@ -3,6 +3,21 @@
 # 限り、根拠をコメントで残して追加する。
 
 [advisories]
-# 現行 Cargo.lock では対象 advisory がすべて解消済みのため ignore は意図的に空。
-# (rsa は lock に未存在、libsqlite3-sys は 0.40.0 で patched >= 0.39 を満たす)
-ignore = []
+# 以下 3 件は修正版が未リリースのため一時 ignore する。
+# 各 ignore は再評価日までに上流の修正版・置換方針を確認すること。
+ignore = [
+    # 再評価日: 2027-03-31T23:59:59+09:00
+    # 理由: eventsource-stream 0.2.3 は RUSTSEC-2026-0733 の修正版が未リリース。
+    # reqwest-eventsource 0.6.0 経由の SSE 入力で、先頭 BOM により読み取りタスクが
+    # panic し得る。直接依存の差し替えは MCP トランスポートの再実装になるため
+    # 一時 ignore とし、上流の修正リリース後に更新する。
+    "RUSTSEC-2026-0733",
+    # 再評価日: 2027-03-31T23:59:59+09:00
+    # 理由: bincode 1.3.3 は unmaintained（修正版なし）。syntect 5.3.0 の推移依存で、
+    # 直接利用はなく、置換はシンタックスハイライト実装の変更になるため一時 ignore。
+    "RUSTSEC-2025-0141",
+    # 再評価日: 2027-03-31T23:59:59+09:00
+    # 理由: chrono 0.4.45 は unmaintained（全版対象・修正版なし）。直接利用が広く、
+    # 置換は jiff/time への移行として別タスクで扱うため一時 ignore。
+    "RUSTSEC-2026-0543",
+]
