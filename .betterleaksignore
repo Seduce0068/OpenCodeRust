@@ -7,3 +7,9 @@ bc186e39ba6085e6b245a6c63da0e2b3e3c588b9:todo.md:generic-credential-uri:1109
 crates/opencode-mcp/src/discovery.rs:generic-credential-uri:120
 crates/opencode-tui/src/api.rs:jwt:1463
 todo.md:generic-credential-uri:1574
+
+# Synthetic/placeholder examples in docs/tests (no real secrets).
+# Fingerprints baselined for full-history scan.
+7bf103f150a4385426f9dd00919b15e88d8dc53c:todo.md:generic-credential-uri:835
+95d55c9b436dd0c25b2f40b69dee18ee85040e3b:crates/opencode-mcp/src/discovery.rs:generic-credential-uri:89
+6d22a4d76bb1e43abcc4a78231f68fd5612c7d51:crates/opencode-tui/src/api.rs:jwt:1260
