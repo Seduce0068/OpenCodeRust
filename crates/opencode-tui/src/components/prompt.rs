@@ -594,8 +594,25 @@ impl Prompt {
     }
 
     pub fn insert_text(&mut self, text: &str) {
-        self.input.insert_str(self.cursor_position, text);
-        self.cursor_position = self.cursor_position.saturating_add(text.len());
+        if text.is_empty() {
+            return;
+        }
+        // Bracketed paste may carry CRLF/CR line endings; normalize to LF so
+        // cursor math and visual line counting stay consistent.
+        let normalized;
+        let text = if text.contains('\r') {
+            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            normalized.as_str()
+        } else {
+            text
+        };
+
+        let mut cursor = self.cursor_position.min(self.input.len());
+        while cursor > 0 && !self.input.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        self.input.insert_str(cursor, text);
+        self.cursor_position = cursor.saturating_add(text.len());
         self.reset_history_cursor();
         self.recompute_suggestions();
     }
@@ -1169,8 +1186,18 @@ fn visual_line_count(text: &str, width: usize) -> usize {
 
     let mut rows = 1usize;
     let mut col = 0usize;
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         if ch == '\n' {
+            rows += 1;
+            col = 0;
+            continue;
+        }
+        if ch == '\r' {
+            // Treat CRLF as a single line break and lone CR as a line break.
+            if matches!(chars.peek(), Some('\n')) {
+                chars.next();
+            }
             rows += 1;
             col = 0;
             continue;
@@ -1799,6 +1826,45 @@ mod tests {
 
         let flag = "🇯🇵X";
         assert_eq!(grapheme_boundaries(flag), vec![0, 8, 9]);
+    }
+
+    #[test]
+    fn insert_text_normalizes_bracketed_paste_line_endings() {
+        with_isolated_prompt(|mut prompt| {
+            prompt.insert_text("hello\r\nworld\r!");
+            assert_eq!(prompt.get_input(), "hello\nworld\n!");
+            assert_eq!(prompt.cursor_position(), "hello\nworld\n!".len());
+        });
+    }
+
+    #[test]
+    fn insert_text_at_cursor_keeps_grapheme_and_cjk_cursor_position() {
+        with_isolated_prompt(|mut prompt| {
+            prompt.set_input("A好B".to_string());
+            // Move cursor to after '好' (A=1 byte, 好=3 bytes)
+            prompt.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::empty()));
+            prompt.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()));
+            prompt.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()));
+            assert_eq!(prompt.cursor_position(), 1 + "好".len());
+
+            prompt.insert_text("界\r\n");
+            assert_eq!(prompt.get_input(), "A好界\nB");
+            assert_eq!(prompt.cursor_position(), 1 + "好".len() + "界\n".len());
+
+            // One left move from after inserted newline lands before '\n' (start of that grapheme/line break boundary behavior)
+            prompt.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()));
+            assert_eq!(prompt.cursor_position(), 1 + "好".len() + "界".len());
+        });
+    }
+
+    #[test]
+    fn visual_line_count_handles_crlf_and_wide_chars() {
+        assert_eq!(visual_line_count("a\r\nb", 10), 2);
+        assert_eq!(visual_line_count("a\rb", 10), 2);
+        // "好好" is 4 display columns total; width 4 fits on one row.
+        assert_eq!(visual_line_count("好好", 4), 1);
+        // width 3 forces wrap before second CJK char (width 2).
+        assert_eq!(visual_line_count("好好", 3), 2);
     }
 
     #[test]
