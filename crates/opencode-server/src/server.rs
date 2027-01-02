@@ -1743,13 +1743,12 @@ async fn load_plugin_auth_store(server_url: &str, state: &ServerState) -> anyhow
     // load_all と異なり、ここでは Err を伝播させてサイレント起動を防ぐ。
     handle_builtin_plugin_load(loader.load_builtins(&context).await)?;
 
-    if !config.plugin.is_empty() && loader.load_all(&config.plugin, &context).await.is_err() {
+    if !config.plugin.is_empty() {
         tracing::warn!(
-            event = "configured_plugins_load_failed",
-            error = "[REDACTED]",
-            "Failed to load configured plugins"
+            event = "configured_plugins_unsupported",
+            plugin_count = config.plugin.len(),
+            "Configured plugins were ignored: plugin execution and automatic npm install are not supported"
         );
-        return Ok(());
     }
 
     // per-instance: この ServerState の loader だけを登録する。
