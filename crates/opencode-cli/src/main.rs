@@ -10019,13 +10019,17 @@ mod tests {
         // project 未指定・他コマンドは従来どおり cwd を使う。
         let cli = Cli::try_parse_from(["opencoderust", "tui"]).expect("parse tui without project");
         assert_eq!(
-            startup_config_dir(&cli.command, Some(&cwd)),
-            Some(cwd.clone())
+            startup_config_dir(&cli.command, Some(&cwd))
+                .as_ref()
+                .and_then(|p| p.canonicalize().ok()),
+            Some(cwd.canonicalize().unwrap_or(cwd.clone()))
         );
         let cli = Cli::try_parse_from(["opencoderust", "serve"]).expect("parse serve");
         assert_eq!(
-            startup_config_dir(&cli.command, Some(&cwd)),
-            Some(cwd.clone())
+            startup_config_dir(&cli.command, Some(&cwd))
+                .as_ref()
+                .and_then(|p| p.canonicalize().ok()),
+            Some(cwd.canonicalize().unwrap_or(cwd.clone()))
         );
 
         let _ = fs::remove_dir_all(&cwd);
