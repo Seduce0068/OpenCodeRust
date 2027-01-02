@@ -6839,6 +6839,18 @@ mod tests {
         SessionPrompt::record_step_snapshots(&mut session, index + 1, "a", "b");
     }
 
+    #[test]
+    fn snapshots_default_off_and_toggle_controls_step_snapshot_capture() {
+        let prompt = SessionPrompt::new(Arc::new(RwLock::new(SessionStateManager::new())));
+        assert!(!prompt.snapshots_enabled);
+
+        let prompt = prompt.with_snapshots_enabled(true);
+        assert!(prompt.snapshots_enabled);
+
+        let prompt = prompt.with_snapshots_enabled(false);
+        assert!(!prompt.snapshots_enabled);
+    }
+
     #[tokio::test]
     async fn step_snapshots_capture_file_changes() {
         use crate::snapshot::Snapshot;

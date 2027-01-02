@@ -198,6 +198,10 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub autoupdate: Option<AutoUpdateMode>,
 
+    /// Upstream v2 update policy. Default is disable (fail-closed, no background update traffic).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateMode>,
+
     // These two lists use replacement (not union) semantics on merge, but they
     // still need a presence bit: an omitted key must leave the accumulated
     // value intact, while an explicit empty array is a real value that clears
@@ -348,6 +352,7 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "share",
         "autoshare",
         "autoupdate",
+        "update",
         "disabled_providers",
         "enabled_providers",
         "model",
@@ -829,6 +834,16 @@ pub enum ShareMode {
 pub enum AutoUpdateMode {
     Boolean(bool),
     Notify(String),
+}
+
+/// Upstream v2 `update` key. Fail-closed default is `disable` (no background updates).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    #[default]
+    Disable,
+    Notify,
+    Auto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -3004,6 +3019,7 @@ impl Config {
         merge_option_replace(&mut self.share, other.share);
         merge_option_replace(&mut self.autoshare, other.autoshare);
         merge_option_replace(&mut self.autoupdate, other.autoupdate);
+        merge_option_replace(&mut self.update, other.update);
         merge_option_replace(&mut self.model, other.model);
         merge_option_replace(&mut self.small_model, other.small_model);
         merge_option_replace(&mut self.default_agent, other.default_agent);
@@ -4621,6 +4637,7 @@ mod tests {
         assert!(config.command.is_none());
         assert!(config.plugin.is_empty());
         assert!(config.autoupdate.is_none());
+        assert_eq!(config.update, Some(UpdateMode::Notify));
         assert_eq!(
             config
                 .worktree
@@ -4643,7 +4660,8 @@ mod tests {
         assert!(known.contains(&"timezone"));
         assert!(known.contains(&"worktree"));
         assert!(known.contains(&"policies"));
-        for key in ["update", "commands", "plugins"] {
+        assert!(known.contains(&"update"));
+        for key in ["commands", "plugins"] {
             assert!(!known.contains(&key), "{key} must stay unmapped");
         }
     }
@@ -5228,5 +5246,36 @@ mod tests {
 
         legacy.merge(native);
         assert_eq!(legacy.snapshots, Some(false));
+    }
+
+    /// Upstream v2 `update` key accepts only disable/notify/auto and defaults to disable.
+    #[test]
+    fn update_key_accepts_known_literals_and_rejects_unknown() {
+        let disable: Config = serde_json::from_str(r#"{"update":"disable"}"#).unwrap();
+        assert_eq!(disable.update, Some(UpdateMode::Disable));
+
+        let notify: Config = serde_json::from_str(r#"{"update":"notify"}"#).unwrap();
+        assert_eq!(notify.update, Some(UpdateMode::Notify));
+
+        let auto: Config = serde_json::from_str(r#"{"update":"auto"}"#).unwrap();
+        assert_eq!(auto.update, Some(UpdateMode::Auto));
+
+        let serialized = serde_json::to_value(&auto).unwrap();
+        assert_eq!(serialized.get("update"), Some(&serde_json::json!("auto")));
+
+        assert!(serde_json::from_str::<Config>(r#"{"update":"maybe"}"#).is_err());
+
+        assert_eq!(UpdateMode::default(), UpdateMode::Disable);
+        assert!(known_config_keys().contains(&"update"));
+
+        let mut base = Config {
+            update: Some(UpdateMode::Notify),
+            ..Default::default()
+        };
+        base.merge(Config {
+            update: Some(UpdateMode::Auto),
+            ..Default::default()
+        });
+        assert_eq!(base.update, Some(UpdateMode::Auto));
     }
 }
