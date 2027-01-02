@@ -3295,3 +3295,93 @@ mod session_persistence_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod session_repository_boundary_tests {
+    use super::SessionRepository;
+    use crate::Database;
+    use chrono::{TimeZone, Utc};
+    use opencode_types::{CacheUsage, ProjectID, Session, SessionID, SessionStatus, TokenUsage};
+
+    fn sample_session(id: &str, title: &str) -> Session {
+        let instant = Utc
+            .timestamp_millis_opt(1_700_000_000_000)
+            .single()
+            .expect("valid timestamp");
+        Session {
+            id: SessionID(id.to_string()),
+            slug: "unicode-slug".to_string(),
+            project_id: ProjectID("project-1".to_string()),
+            directory: ".".to_string(),
+            parent_id: None,
+            title: title.to_string(),
+            version: "1.0.0".to_string(),
+            time: opencode_types::TimeInfo {
+                created: 1_700_000_000_000,
+                updated: 1_700_000_000_000,
+                compacting: None,
+                archived: None,
+            },
+            messages: Vec::new(),
+            summary: None,
+            share: None,
+            revert: None,
+            permission: None,
+            usage: Some(TokenUsage {
+                input: 1.0,
+                output: 2.0,
+                reasoning: 0.0,
+                cache: CacheUsage {
+                    read: 0.0,
+                    write: 0.0,
+                },
+                total_cost: 0.0,
+            }),
+            status: SessionStatus::Active,
+            metadata: std::collections::HashMap::new(),
+            created_at: instant,
+            updated_at: instant,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_get_roundtrip_preserves_unicode_title_and_duplicate_id_errors() {
+        let database = Database::in_memory().await.expect("database initializes");
+        let repository = SessionRepository::new(database.pool().clone());
+
+        let title = "日本語タイトル 🚀 / emoji + accents é";
+        repository
+            .create(&sample_session("session-unicode", title))
+            .await
+            .expect("create unicode session");
+
+        let loaded = repository
+            .get("session-unicode")
+            .await
+            .expect("get succeeds")
+            .expect("session exists");
+        assert_eq!(loaded.title, title);
+        assert_eq!(loaded.id.0, "session-unicode");
+
+        // Duplicate primary key should not silently overwrite.
+        let err = repository
+            .create(&sample_session("session-unicode", "other"))
+            .await
+            .expect_err("duplicate id must fail");
+        let _ = err;
+
+        let still = repository
+            .get("session-unicode")
+            .await
+            .expect("get after duplicate")
+            .expect("session still exists");
+        assert_eq!(still.title, title);
+
+        // Missing session returns None (not an error).
+        let missing = repository
+            .get("no-such-session")
+            .await
+            .expect("missing get");
+        assert!(missing.is_none());
+    }
+}
