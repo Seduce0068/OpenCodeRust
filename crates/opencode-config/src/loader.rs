@@ -6718,4 +6718,53 @@ mod wellknown_permissions_tests {
             serde_json::to_value(&merged).unwrap()
         );
     }
+
+    #[test]
+    fn load_from_file_handles_missing_invalid_dotdot_and_symlink_paths() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        // Non-existent file is ignored (optional config path).
+        let missing = dir.path().join("missing.json");
+        let mut loader = ConfigLoader::new().without_global_config();
+        loader
+            .load_from_file(&missing)
+            .expect("missing config file should be ignored");
+        assert!(loader.config_paths().is_empty());
+        assert_eq!(loader.get_config().model, None);
+
+        // Invalid syntax is surfaced as an error.
+        let bad = dir.path().join("bad.jsonc");
+        fs::write(&bad, "{\n  \"model\": \n}").expect("write bad config");
+        let mut bad_loader = ConfigLoader::new().without_global_config();
+        let err = bad_loader
+            .load_from_file(&bad)
+            .expect_err("invalid syntax should fail");
+        assert!(err.to_string().contains("Failed to parse config"));
+
+        // Non-normalized path with `.` / `..` segments still loads.
+        let nested = dir.path().join("nested");
+        fs::create_dir_all(&nested).expect("create nested dir");
+        let rel_target = dir.path().join("config.json");
+        fs::write(&rel_target, r#"{"model": "dotdot-ok"}"#).expect("write config");
+        let dotdot = nested.join(".././config.json");
+        let mut rel_loader = ConfigLoader::new().without_global_config();
+        rel_loader
+            .load_from_file(&dotdot)
+            .expect("dotdot path should load");
+        assert_eq!(rel_loader.get_config().model.as_deref(), Some("dotdot-ok"));
+
+        // Symlinked config path is loaded (Unix).
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.json");
+            fs::write(&target, r#"{"model": "symlink-ok"}"#).expect("write target");
+            let link = dir.path().join("linked.json");
+            std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+            let mut sym_loader = ConfigLoader::new().without_global_config();
+            sym_loader
+                .load_from_file(&link)
+                .expect("symlinked config should load");
+            assert_eq!(sym_loader.get_config().model.as_deref(), Some("symlink-ok"));
+        }
+    }
 }
