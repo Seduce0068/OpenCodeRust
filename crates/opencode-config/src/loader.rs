@@ -2701,6 +2701,26 @@ pub fn apply_post_load_transforms(config: &mut Config, inject_environment_defaul
         }
     }
 
+    // 未配線の experimental フラグはサイレントに無視せず、起動時の設定読込で明示警告する。
+    // 値自体はログへ出さない（設定内容の漏えい防止）。
+    if let Some(experimental) = config.experimental.as_ref() {
+        if experimental.batch_tool.is_some() {
+            tracing::warn!(
+                "experimental.batch_tool is configured but not yet wired; value is ignored at runtime"
+            );
+        }
+        if experimental.primary_tools.is_explicit() {
+            tracing::warn!(
+                "experimental.primary_tools is configured but not yet wired; value is ignored at runtime"
+            );
+        }
+        if experimental.continue_loop_on_deny.is_some() {
+            tracing::warn!(
+                "experimental.continue_loop_on_deny is configured but not yet wired; value is ignored at runtime"
+            );
+        }
+    }
+
     // Deduplicate plugins, preserving whether the source explicitly set the key.
     config.plugin = std::mem::take(&mut config.plugin).map_values(deduplicate_plugins);
 
@@ -5263,6 +5283,43 @@ theme = "dark"
             .as_ref()
             .and_then(|experimental| experimental.mcp_timeout)
             .is_none());
+    }
+
+    #[test]
+    fn experimental_unwired_fields_preserved_and_not_silently_mutated() {
+        // Startup warns about these (see CLI diagnostic test), but values must remain
+        // parseable and unchanged so existing configs keep loading with no behavior break.
+        let mut config: Config = serde_json::from_str(
+            r#"{
+                "experimental":{
+                    "batch_tool": true,
+                    "primary_tools": ["bash","edit"],
+                    "continue_loop_on_deny": false
+                }
+            }"#,
+        )
+        .unwrap();
+        apply_post_load_transforms(&mut config, true);
+
+        let experimental = config.experimental.expect("experimental section preserved");
+        assert_eq!(experimental.batch_tool, Some(true));
+        assert!(experimental.primary_tools.is_explicit());
+        assert_eq!(
+            experimental.primary_tools.as_slice(),
+            &["bash".to_string(), "edit".to_string()]
+        );
+        assert_eq!(experimental.continue_loop_on_deny, Some(false));
+    }
+
+    #[test]
+    fn experimental_unwired_fields_absent_produce_no_mutation() {
+        let mut config: Config = serde_json::from_str(r#"{"model":"x/y"}"#).unwrap();
+        let before = serde_json::to_value(&config).unwrap();
+        apply_post_load_transforms(&mut config, true);
+        let after = serde_json::to_value(&config).unwrap();
+        // no experimental section injected; existing fields unchanged
+        assert_eq!(before["model"], after["model"]);
+        assert!(config.experimental.is_none());
     }
 
     // ── CFGCONV-R1-02 regression tests: env username must not be persisted ──
