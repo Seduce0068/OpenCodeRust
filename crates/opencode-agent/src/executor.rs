@@ -1096,7 +1096,7 @@ mod tests {
     /// ガードを取り、conversation 上書きまで保持していること。
     #[test]
     fn prompt_subsession_serializes_full_critical_section() {
-        let source = include_str!("executor.rs");
+        let source = include_str!("executor.rs").replace("\r\n", "\n");
         let start = source
             .find("with_prompt_subsession(")
             .expect("callback must exist");

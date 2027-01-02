@@ -3449,10 +3449,11 @@ mod tests {
         let mut loader = ConfigLoader::new().without_global_config();
         loader.load_all(&root).unwrap();
 
+        let expected = config_path.canonicalize().unwrap_or(config_path.clone());
         let hits = loader
             .config_paths()
             .iter()
-            .filter(|path| path.as_path() == config_path.as_path())
+            .filter(|path| path.as_path() == expected.as_path())
             .count();
         assert_eq!(hits, 1, "the .opencode config must be loaded exactly once");
 
