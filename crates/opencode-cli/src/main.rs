@@ -10039,7 +10039,10 @@ mod tests {
 
         // 起動時 tracing と同じ解決経路を通す。
         let startup_dir = startup_config_dir(&cli.command, Some(&cwd_dir)).expect("startup dir");
-        assert_eq!(startup_dir, project_dir);
+        assert_eq!(
+            startup_dir.canonicalize().unwrap_or(startup_dir.clone()),
+            project_dir.canonicalize().unwrap_or(project_dir.clone())
+        );
         let level = config_for(&startup_dir)
             .expect("config_for project")
             .log_level;
@@ -10073,7 +10076,10 @@ mod tests {
 
         let cli = Cli::try_parse_from(["opencoderust", "tui"]).expect("parse tui without project");
         let startup_dir = startup_config_dir(&cli.command, Some(&cwd_dir)).expect("startup dir");
-        assert_eq!(startup_dir, cwd_dir);
+        assert_eq!(
+            startup_dir.canonicalize().unwrap_or(startup_dir.clone()),
+            cwd_dir.canonicalize().unwrap_or(cwd_dir.clone())
+        );
         let level = config_for(&startup_dir).expect("config_for cwd").log_level;
         assert_eq!(
             level.as_deref(),

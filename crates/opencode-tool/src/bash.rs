@@ -459,6 +459,7 @@ impl Tool for BashTool {
             ToolError::execution_with_source(format!("Failed to spawn process: {}", e), e)
         })?;
 
+        #[cfg(unix)]
         let child_pid = child.id();
 
         let stdout = child.stdout.take().unwrap();

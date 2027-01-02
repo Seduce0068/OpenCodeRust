@@ -459,10 +459,15 @@ impl Default for ConfigLoader {
 }
 
 fn get_global_config_path() -> PathBuf {
-    let config_dir = if cfg!(target_os = "macos") {
-        dirs::config_dir().unwrap_or_else(|| PathBuf::from("~/.config"))
-    } else if cfg!(target_os = "windows") {
+    let config_dir = if cfg!(target_os = "windows") {
         dirs::config_dir().unwrap_or_else(|| PathBuf::from("%APPDATA%"))
+    } else if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            p
+        } else {
+            dirs::config_dir().unwrap_or_else(|| PathBuf::from("~/.config"))
+        }
     } else {
         dirs::config_dir().unwrap_or_else(|| PathBuf::from("~/.config"))
     };
