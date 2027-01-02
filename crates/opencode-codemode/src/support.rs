@@ -684,4 +684,36 @@ mod tests {
 
         assert!(unsupported_kinds(source).is_empty());
     }
+
+    #[test]
+    fn reports_unsupported_control_flow_and_module_syntax() {
+        let source = r#"
+            export const value = 1;
+            import value2 from "./x";
+            with ({}) { value; }
+            debugger;
+        "#;
+
+        assert_eq!(
+            unsupported_kinds(source),
+            vec![
+                "ExportDeclaration",
+                "ImportDeclaration",
+                "WithStatement",
+                "DebuggerStatement",
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_unsupported_meta_property_and_super_expressions() {
+        let source = r#"
+            function f() { return new.target; }
+            class A extends B { constructor() { super(); } }
+        "#;
+
+        let kinds = unsupported_kinds(source);
+        assert!(kinds.contains(&"NewTarget"));
+        assert!(kinds.contains(&"ClassDeclaration"));
+    }
 }
