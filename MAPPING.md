@@ -10,7 +10,7 @@ tags:
 verified:
   by: dsh
   at: "2026-11-19T07:33:31+09:00"
-updated: "2026-12-24T11:25:06+09:00"
+updated: "2027-01-02T19:27:08+09:00"
 ---
 
 ## 文書の位置付け
@@ -388,3 +388,51 @@ M-38 で AbortHandle 保持が見送り済みである点も変更リスクの�
 
 upstream を更新したら、本表の commit 記録を更新し、対応と欠落の状態を
 checkout の path で再確認する。
+
+## Non-goal (明示)
+
+次は OpenCodeRust の現時点の対象外 (Non-goal) とする。
+欠落の記録とは別に、実装・parity 対象に含めない境界を明示する。
+
+<!-- markdownlint-disable MD013 -->
+| 領域 | 扱い | 根拠 / メモ |
+| --- | --- | --- |
+| Desktop GUI | Non-goal | upstream `packages/desktop` 等は存在するが、本リポジトリは CLI / TUI / server / core crate を対象とし Desktop GUI parity は追わない。 |
+| automations | Non-goal | `automations` は upstream schema キーとして確認済み (2026-12-22 実測メモ)。Rust 側は schema 受理のみで runtime 動作配線なし。自動化機能の parity は対象外。 |
+| enterprise | Non-goal | `Config.enterprise` は parse/merge されるが runtime 消費箇所は 0 件 (本書「未配線の設定フィールド」参照)。enterprise 機能は対象外。 |
+| experimental 4ルート (`/experimental/analyze`, `/experimental/generate`, `/experimental/refactor`, `/experimental/test`) | Non-goal | Rust server では実処理未実装。`/experimental/generate` は登録済みで 501、未登録サブパスは 404 (`crates/opencode-server/src/routes.rs`)。実 handler parity は対象外。 |
+<!-- markdownlint-enable MD013 -->
+
+## 実機ベンチマーク結果 (2027-01-02 実測)
+
+以下はローカル実機で実際に計測した値のみを記載する。
+未計測項目は捏造しない。
+
+### 計測環境
+
+- 計測日: 2027-01-02 (ローカル実測)
+- Git HEAD: `7cc1f89` (`master`, `origin/master`)
+- OS: Linux 7.0.0-56-generic x86_64 GNU/Linux
+- CPU: AMD Ryzen 5 3600 6-Core Processor
+- RAM: 62Gi
+- rustc: `rustc 1.101.0 (4fe83d837 2026-12-22)`
+- cargo: `cargo 1.101.0 (6b5fa4792 2026-12-16)`
+- `CARGO_TARGET_DIR=/tmp/cargo-target` (既存キャッシュあり)
+
+### 実測値
+
+<!-- markdownlint-disable MD013 -->
+| 項目 | コマンド (要旨) | 結果 (実測) |
+| --- | --- | --- |
+| config crate 単体テスト | `cargo test -p opencode-config --lib` | exit 0 / 250 passed, 0 failed / test 0.06s / wall 5.68s |
+| server crate check | `cargo check -p opencode-server` | exit 0 / wall 14.26s |
+| server crate 単体テスト | `cargo test -p opencode-server --lib` | exit 0 / 392 passed, 0 failed / test 2.09s / wall 45.14s |
+<!-- markdownlint-enable MD013 -->
+
+### 未計測 / 注記
+
+- release ビルドサイズ、起動時間、メモリ常駐量、
+  上流 TS 実装との比較ベンチは未計測。
+- wall time はキャッシュ済み `CARGO_TARGET_DIR` を使った
+  ローカル計測値であり、クリーンビルド時間ではない。
+- CI 環境・他マシンでの再現値は未計測。
