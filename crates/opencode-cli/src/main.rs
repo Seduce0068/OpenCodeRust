@@ -10803,7 +10803,9 @@ mod tests {
             vec!["opencoderust", "run", "--fork", "hi"],
             vec!["opencoderust", "run", "--share", "hi"],
         ] {
-            let err = Cli::try_parse_from(args).err().expect("session flags require --attach");
+            let err = Cli::try_parse_from(args)
+                .err()
+                .expect("session flags require --attach");
             let msg = err.to_string();
             assert!(
                 msg.contains("--attach") || msg.to_lowercase().contains("required"),
