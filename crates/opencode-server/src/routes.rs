@@ -13763,4 +13763,41 @@ mod extractor_rejection_tests {
         assert_eq!(renamed.status, "renamed");
         assert!(renamed.staged);
     }
+
+    #[tokio::test]
+    async fn send_sse_event_serializes_unicode_and_empty_payload() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let payload = StreamEvent {
+            event_type: "message.part.delta".to_string(),
+            content: Some("こんにちは🚀 \"quote\" \n\t".to_string()),
+            message_id: Some("msg-1".to_string()),
+            done: Some(false),
+            tool_call_id: None,
+            tool_name: None,
+            input: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            error: None,
+        };
+
+        send_sse_event(&tx, "message.part.delta", payload).await;
+        let event = rx.recv().await.expect("unicode payload event sent");
+        let _ = event.expect("infallible");
+
+        let empty = StreamEvent {
+            event_type: "done".to_string(),
+            content: None,
+            message_id: None,
+            done: Some(true),
+            tool_call_id: None,
+            tool_name: None,
+            input: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            error: None,
+        };
+        send_sse_event(&tx, "done", empty).await;
+        let event = rx.recv().await.expect("empty payload event sent");
+        let _ = event.expect("infallible");
+    }
 }
