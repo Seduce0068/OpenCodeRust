@@ -1740,6 +1740,128 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_multi_file_patch_normalizes_crlf_and_mixed_newlines() {
+        let patch = "--- a/file.txt\r\n+++ b/file.txt\r\n@@ -1,2 +1,2 @@\r\n line1\r-old\r\n+new\r";
+        let parsed = parse_multi_file_patch(patch).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].path, "file.txt");
+        assert_eq!(parsed[0].hunks.len(), 1);
+        let hunk = &parsed[0].hunks[0];
+        assert_eq!(hunk.lines.len(), 3);
+        assert!(matches!(&hunk.lines[0], PatchLine::Context(s) if s == "line1"));
+        assert!(matches!(&hunk.lines[1], PatchLine::Remove(s) if s == "old"));
+        assert!(matches!(&hunk.lines[2], PatchLine::Add(s) if s == "new"));
+    }
+
+    #[test]
+    fn apply_hunks_preserves_unicode_and_multibyte_lines() {
+        let hunk = Hunk {
+            old_start: 2,
+            old_count: 2,
+            new_start: 2,
+            new_count: 2,
+            lines: vec![
+                PatchLine::Remove("こんにちは".into()),
+                PatchLine::Add("こんばんは🌙".into()),
+                PatchLine::Context("emoji: 😀".into()),
+            ],
+            declared_counts: None,
+            replace_entire_file: false,
+        };
+        let original = "header\nこんにちは\nemoji: 😀\nfooter";
+        let out = apply_hunks(original, &[hunk]).unwrap();
+        assert_eq!(out, "header\nこんばんは🌙\nemoji: 😀\nfooter");
+    }
+
+    #[test]
+    fn apply_hunks_trailing_newline_boundary() {
+        // 末尾改行なしの入力は末尾改行なしで返る。
+        let hunk_no_trailing = Hunk {
+            old_start: 2,
+            old_count: 1,
+            new_start: 2,
+            new_count: 1,
+            lines: vec![
+                PatchLine::Remove("beta".into()),
+                PatchLine::Add("BETA".into()),
+            ],
+            declared_counts: None,
+            replace_entire_file: false,
+        };
+        let without_trailing = "alpha\nbeta\ngamma";
+        let out_without = apply_hunks(without_trailing, &[hunk_no_trailing]).unwrap();
+        assert_eq!(out_without, "alpha\nBETA\ngamma");
+
+        // 末尾改行あり入力でも、apply_hunks は lines().join("\n") のため
+        // 現状は末尾改行を保持しない（既存挙動の境界として固定）。
+        let hunk_with_trailing = Hunk {
+            old_start: 2,
+            old_count: 1,
+            new_start: 2,
+            new_count: 1,
+            lines: vec![
+                PatchLine::Remove("beta".into()),
+                PatchLine::Add("BETA".into()),
+            ],
+            declared_counts: None,
+            replace_entire_file: false,
+        };
+        let with_trailing = "alpha\nbeta\ngamma\n";
+        let out_with = apply_hunks(with_trailing, &[hunk_with_trailing]).unwrap();
+        assert_eq!(out_with, "alpha\nBETA\ngamma");
+    }
+
+    #[test]
+    fn parse_multi_file_patch_without_hunks_returns_empty() {
+        // ヘッダはあるが @@ hunk が無い場合は有効なパッチとして解釈できない。
+        let patch = "--- a/file.txt\n+++ b/file.txt\n";
+        let parsed = parse_multi_file_patch(patch).unwrap();
+        assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn apply_hunks_is_position_based_even_when_duplicate_text_exists() {
+        // 同一テキストが複数回現れても、hunk は宣言位置（+offset）で照合される。
+        let hunk = Hunk {
+            old_start: 3,
+            old_count: 1,
+            new_start: 3,
+            new_count: 1,
+            lines: vec![
+                PatchLine::Remove("dup".into()),
+                PatchLine::Add("changed".into()),
+            ],
+            declared_counts: None,
+            replace_entire_file: false,
+        };
+        let original = "dup\nkeep\ndup\n";
+        let out = apply_hunks(original, &[hunk]).unwrap();
+        // 位置ベース適用のため末尾側の重複行のみが更新される。
+        // （apply_hunks は lines().join("\n") を返すため末尾改行は保持しない既存挙動）
+        assert_eq!(out, "dup\nkeep\nchanged");
+    }
+
+    #[test]
+    fn apply_hunks_rejects_missing_context_at_position() {
+        // コンテキストが別位置には存在しても、宣言位置に無ければ stale として拒否する。
+        let hunk = Hunk {
+            old_start: 1,
+            old_count: 2,
+            new_start: 1,
+            new_count: 2,
+            lines: vec![
+                PatchLine::Context("target".into()),
+                PatchLine::Remove("old".into()),
+                PatchLine::Add("new".into()),
+            ],
+            declared_counts: None,
+            replace_entire_file: false,
+        };
+        let err = apply_hunks("other\ntarget\nold\n", &[hunk]).unwrap_err();
+        assert!(matches!(err, ToolError::ExecutionError(_)));
+    }
+
     #[tokio::test]
     async fn stale_patches_are_rejected_and_leave_file_unchanged() {
         let tmp = tempfile::tempdir().unwrap();
