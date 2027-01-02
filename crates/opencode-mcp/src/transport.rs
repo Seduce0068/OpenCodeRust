@@ -933,6 +933,9 @@ mod http_sse_limit_tests {
                 }
             };
             stream
+                .set_nonblocking(false)
+                .expect("mock stream must be blocking");
+            stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("mock read timeout");
             stream
@@ -1198,8 +1201,12 @@ mod http_sse_limit_tests {
             };
             connected_thread.store(true, Ordering::Release);
             stream
+                .set_nonblocking(false)
+                .expect("mock stream must be blocking");
+            stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("mock read timeout");
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
             // リクエスト（ヘッダ + Content-Length 分のボディ）を読み捨てる。
             let mut buf = Vec::new();

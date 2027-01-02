@@ -779,8 +779,12 @@ mod tests {
                         }
                     };
                     stream
+                        .set_nonblocking(false)
+                        .expect("mock stream must be blocking");
+                    stream
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .expect("mock stream read timeout");
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                     seen_for_thread
                         .lock()
                         .expect("mock seen lock")
@@ -789,12 +793,8 @@ mod tests {
                         "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
-                    stream
-                        .write_all(headers.as_bytes())
-                        .expect("mock must write headers");
-                    stream
-                        .write_all(body.as_bytes())
-                        .expect("mock must write body");
+                    let _ = stream.write_all(headers.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
                 }
             });
             Self {

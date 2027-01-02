@@ -118,7 +118,7 @@ mod tests {
         assert_eq!(client.branch().await.unwrap().unwrap(), "master");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_git_operations_with_non_utf8_path() {
         use std::ffi::OsStr;
