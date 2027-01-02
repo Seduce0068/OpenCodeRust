@@ -326,4 +326,69 @@ mod tests {
         assert!(disabled_tools.contains("bash"));
         assert!(!disabled_tools.contains("read"));
     }
+
+    #[test]
+    fn test_evaluate_precedence_and_pattern_boundaries() {
+        let ruleset = vec![
+            PermissionRule {
+                permission: "bash".to_string(),
+                pattern: "*".to_string(),
+                action: PermissionAction::Allow,
+            },
+            PermissionRule {
+                permission: "bash".to_string(),
+                pattern: "rm *".to_string(),
+                action: PermissionAction::Deny,
+            },
+            PermissionRule {
+                permission: "bash".to_string(),
+                pattern: "rm -rf *".to_string(),
+                action: PermissionAction::Ask,
+            },
+        ];
+        let rulesets = std::slice::from_ref(&ruleset);
+
+        // Last matching rule wins.
+        let allow = evaluate("bash", "ls", rulesets);
+        assert_eq!(allow.action, PermissionAction::Allow);
+
+        let deny = evaluate("bash", "rm foo", rulesets);
+        assert_eq!(deny.action, PermissionAction::Deny);
+
+        let ask = evaluate("bash", "rm -rf /tmp/x", rulesets);
+        assert_eq!(ask.action, PermissionAction::Ask);
+
+        // No match falls back to Ask default.
+        let fallback = evaluate("edit", "foo.txt", rulesets);
+        assert_eq!(fallback.action, PermissionAction::Ask);
+        assert_eq!(fallback.permission, "edit");
+        assert_eq!(fallback.pattern, "*");
+
+        // Permission and pattern matching are case-sensitive.
+        let case_mismatch = evaluate("Bash", "ls", rulesets);
+        assert_eq!(case_mismatch.action, PermissionAction::Ask);
+
+        // Prefix wildcard matches nested paths; empty pattern matches only empty text.
+        let nested = vec![PermissionRule {
+            permission: "read".to_string(),
+            pattern: "src/*".to_string(),
+            action: PermissionAction::Allow,
+        }];
+        let nested_rulesets = std::slice::from_ref(&nested);
+        let nested_match = evaluate("read", "src/lib/nested.rs", nested_rulesets);
+        assert_eq!(nested_match.action, PermissionAction::Allow);
+        let nested_miss = evaluate("read", "srcfile", nested_rulesets);
+        assert_eq!(nested_miss.action, PermissionAction::Ask);
+
+        let empty_pattern = vec![PermissionRule {
+            permission: "read".to_string(),
+            pattern: "".to_string(),
+            action: PermissionAction::Deny,
+        }];
+        let empty_rulesets = std::slice::from_ref(&empty_pattern);
+        let empty_text = evaluate("read", "", empty_rulesets);
+        assert_eq!(empty_text.action, PermissionAction::Deny);
+        let non_empty = evaluate("read", "foo", empty_rulesets);
+        assert_eq!(non_empty.action, PermissionAction::Ask);
+    }
 }
