@@ -614,4 +614,34 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn execute_unknown_tool_returns_invalid_arguments_with_context() {
+        let registry = create_default_registry().await;
+        let ctx = ToolContext::new(
+            "session-1".to_string(),
+            "message-1".to_string(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        );
+        let err = registry
+            .execute("no_such_tool", serde_json::json!({}), ctx)
+            .await
+            .expect_err("unknown tool must fail");
+
+        match err {
+            ToolError::InvalidArguments(msg) => {
+                assert!(msg.contains("no_such_tool"), "missing tool name: {msg}");
+                assert!(
+                    msg.contains("not found in registry"),
+                    "missing context: {msg}"
+                );
+                assert!(
+                    msg.contains("Available tools:"),
+                    "should list available tools: {msg}"
+                );
+                assert!(msg.contains("read"), "should suggest common tools: {msg}");
+            }
+            other => panic!("expected InvalidArguments, got {other:?}"),
+        }
+    }
 }
