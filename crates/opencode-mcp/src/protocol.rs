@@ -481,6 +481,41 @@ mod tests {
     }
 
     #[test]
+    fn parse_json_str_rejects_empty_input_and_preserves_unicode_payloads() {
+        let empty = JsonRpcMessage::parse_json_str("").expect_err("empty input must fail");
+        assert!(!empty.to_string().is_empty());
+
+        let whitespace =
+            JsonRpcMessage::parse_json_str("   \n\t  ").expect_err("whitespace input must fail");
+        assert!(!whitespace.to_string().is_empty());
+
+        let raw = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"text":"こんにちは🚀","nested":{"emoji":"😀"}}}"#;
+        match JsonRpcMessage::parse_json_str(raw).expect("unicode notification parses") {
+            JsonRpcMessage::Notification(notification) => {
+                assert_eq!(notification.method, "tools/call");
+                assert_eq!(
+                    notification.params,
+                    Some(json!({ "text": "こんにちは🚀", "nested": { "emoji": "😀" } }))
+                );
+            }
+            other => panic!("expected notification, got {other:?}"),
+        }
+
+        let err_raw = r#"{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"Method not found: 😀","data":{"detail":"未知メソッド"}}}"#;
+        match JsonRpcMessage::parse_json_str(err_raw).expect("error response parses") {
+            JsonRpcMessage::Response(response) => {
+                assert_eq!(response.id, 9);
+                assert!(response.result.is_none());
+                let err = response.error.expect("error present");
+                assert_eq!(err.code, -32601);
+                assert_eq!(err.message, "Method not found: 😀");
+                assert_eq!(err.data, Some(json!({ "detail": "未知メソッド" })));
+            }
+            other => panic!("expected response, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn initialize_params_default_uses_expected_constants() {
         let params = InitializeParams::default();
         assert_eq!(params.protocol_version, "2024-11-05");
