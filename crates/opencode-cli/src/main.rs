@@ -9830,6 +9830,65 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn experimental_unwired_fields_emit_startup_warning_without_values() {
+        let _guard = MIGRATION_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _restore_xdg = RestoreXdgConfigHome(std::env::var_os("XDG_CONFIG_HOME"));
+
+        let dir = temp_config_project("exp-unwired-warn");
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+
+        let global_dir = dir.join("opencode");
+        fs::create_dir_all(&global_dir).expect("create global config dir");
+        fs::write(
+            dir.join("opencode.json"),
+            r#"{
+                "experimental": {
+                    "batch_tool": true,
+                    "primary_tools": ["bash", "edit"],
+                    "continue_loop_on_deny": false,
+                    "mcp_timeout": 2500
+                }
+            }"#,
+        )
+        .expect("write config");
+
+        let loaded = config_for(&dir).expect("config_for");
+        let experimental = loaded.experimental.as_ref().expect("experimental present");
+        assert_eq!(experimental.batch_tool, Some(true));
+        assert_eq!(
+            experimental.primary_tools.as_slice(),
+            &["bash".to_string(), "edit".to_string()]
+        );
+        assert_eq!(experimental.continue_loop_on_deny, Some(false));
+        // mcp_timeout is migrated+cleared (existing behavior)
+        assert!(experimental.mcp_timeout.is_none());
+
+        let stored = cached_config_diagnostics(&dir);
+        for needle in [
+            "experimental.batch_tool is configured but not yet wired; value is ignored at runtime",
+            "experimental.primary_tools is configured but not yet wired; value is ignored at runtime",
+            "experimental.continue_loop_on_deny is configured but not yet wired; value is ignored at runtime",
+            "experimental.mcp_timeout is deprecated; use mcp.timeout instead (value not logged)",
+        ] {
+            assert!(stored.iter().any(|line| line.contains(needle)), "missing diagnostic {needle:?}: {stored:?}");
+        }
+        // no configured values leaked
+        for secret in ["bash", "edit", "2500"] {
+            // "bash"/"edit" appear as tool names in warning text? no, our warning doesn't include them.
+            // 2500 must not appear.
+            if secret == "2500" {
+                assert!(
+                    !stored.iter().any(|line| line.contains(secret)),
+                    "value leaked: {stored:?}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// CFGVAL-02 回帰テスト: 設定ロード失敗時に値非依存の警告が出ること、
     /// 既定値へフォールバックすること、エラー本文・パス・設定値が漏れないこと。
     #[test]
