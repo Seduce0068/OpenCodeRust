@@ -6195,8 +6195,161 @@ pub struct SymbolInfo {
     pub line: usize,
 }
 
-async fn find_symbols(QueryParams(_query): QueryParams<FindSymbolsQuery>) -> Response {
-    not_implemented("find_symbols")
+fn symbol_kind_and_name(trimmed: &str) -> Option<(&'static str, String)> {
+    let rest = trimmed
+        .strip_prefix("pub(crate) ")
+        .or_else(|| trimmed.strip_prefix("pub(super) "))
+        .or_else(|| trimmed.strip_prefix("pub "))
+        .unwrap_or(trimmed);
+    let (kind, after) = if let Some(r) = rest.strip_prefix("async fn ") {
+        ("function", r)
+    } else if let Some(r) = rest.strip_prefix("fn ") {
+        ("function", r)
+    } else if let Some(r) = rest.strip_prefix("struct ") {
+        ("struct", r)
+    } else if let Some(r) = rest.strip_prefix("enum ") {
+        ("enum", r)
+    } else if let Some(r) = rest.strip_prefix("trait ") {
+        ("trait", r)
+    } else if let Some(r) = rest.strip_prefix("type ") {
+        ("type", r)
+    } else if let Some(r) = rest.strip_prefix("const ") {
+        ("constant", r)
+    } else if let Some(r) = rest.strip_prefix("static ") {
+        ("variable", r)
+    } else if let Some(r) = rest.strip_prefix("mod ") {
+        ("module", r)
+    } else {
+        let r = rest.strip_prefix("macro_rules! ")?;
+        ("macro", r)
+    };
+    let name: String = after
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    Some((kind, name))
+}
+
+fn collect_symbol_matches(
+    base_path: PathBuf,
+    root: PathBuf,
+    query: String,
+    limit: usize,
+) -> Result<Vec<SymbolInfo>> {
+    let needle = query.to_lowercase();
+    fn scan_file(
+        path: &FsPath,
+        needle: &str,
+        results: &mut Vec<SymbolInfo>,
+        limit: usize,
+    ) -> Result<()> {
+        if results.len() >= limit {
+            return Ok(());
+        }
+        let content = match read_bounded_text(path) {
+            Ok(Some(content)) => content,
+            Ok(None) => return Err(ApiError::BadRequest(FILE_TOO_LARGE_MESSAGE.to_owned())),
+            Err(_) => return Ok(()),
+        };
+        for (line_num, line) in content.lines().enumerate() {
+            if results.len() >= limit {
+                break;
+            }
+            if let Some((kind, name)) = symbol_kind_and_name(line.trim_start()) {
+                if name.to_lowercase().contains(needle) {
+                    results.push(SymbolInfo {
+                        name,
+                        kind: kind.to_string(),
+                        path: path.to_string_lossy().to_string(),
+                        line: line_num + 1,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn walk(
+        path: &FsPath,
+        root: &FsPath,
+        needle: &str,
+        results: &mut Vec<SymbolInfo>,
+        limit: usize,
+        visited: &mut HashSet<PathBuf>,
+        depth: usize,
+    ) -> Result<()> {
+        if results.len() >= limit {
+            return Ok(());
+        }
+        if depth >= MAX_SCAN_DEPTH || !enter_scan_dir(path, visited) {
+            return Ok(());
+        }
+        if path.is_dir() {
+            let entries = match std::fs::read_dir(path) {
+                Ok(entries) => entries,
+                Err(_) => return Ok(()),
+            };
+            for entry in entries.flatten() {
+                if results.len() >= limit {
+                    break;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path_buf = entry.path();
+                if !is_within_root(&path_buf, root) {
+                    continue;
+                }
+                let is_symlink = kind.is_symlink();
+                if is_symlink && path_buf.is_dir() {
+                    continue;
+                }
+                if !is_symlink && kind.is_dir() {
+                    walk(&path_buf, root, needle, results, limit, visited, depth + 1)?;
+                } else if (!is_symlink && kind.is_file()) || (is_symlink && path_buf.is_file()) {
+                    scan_file(&path_buf, needle, results, limit)?;
+                }
+            }
+        } else if path.is_file() {
+            scan_file(path, needle, results, limit)?;
+        }
+        Ok(())
+    }
+
+    let mut results = Vec::new();
+    let mut visited = HashSet::new();
+    walk(
+        &base_path,
+        &root,
+        &needle,
+        &mut results,
+        limit,
+        &mut visited,
+        0,
+    )?;
+    Ok(results)
+}
+
+async fn find_symbols(
+    QueryParams(query): QueryParams<FindSymbolsQuery>,
+) -> Result<Json<Vec<SymbolInfo>>> {
+    let needle = query.query.trim().to_string();
+    if needle.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let root = project_root()?;
+    let base_path = root.clone();
+    let limit = 100usize;
+    let results =
+        tokio::task::spawn_blocking(move || collect_symbol_matches(base_path, root, needle, limit))
+            .await
+            .map_err(|e| {
+                ApiError::InternalError(format!("find_symbols scan task failed: {}", e))
+            })??;
+    Ok(Json(results))
 }
 
 fn permission_routes() -> Router<Arc<ServerState>> {
@@ -7538,10 +7691,58 @@ async fn web_index() -> Html<&'static str> {
     Html(include_str!("../static/index.html"))
 }
 
-// --- /doc endpoint: 未実装 (501) ---
+// --- /doc endpoint: OpenAPI JSON ---
 
-async fn get_doc() -> Response {
-    not_implemented("doc")
+async fn get_doc() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "OpenCodeRust API",
+            "version": env!("CARGO_PKG_VERSION")
+        },
+        "paths": {
+            "/doc": {
+                "get": {
+                    "summary": "Get OpenAPI document",
+                    "responses": {
+                        "200": { "description": "OpenAPI JSON document" }
+                    }
+                }
+            },
+            "/find/file": {
+                "get": {
+                    "summary": "Find files by name query",
+                    "parameters": [
+                        { "name": "query", "in": "query", "required": true, "schema": { "type": "string" } },
+                        { "name": "type", "in": "query", "required": false, "schema": { "type": "string", "enum": ["file", "directory"] } },
+                        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer" } }
+                    ],
+                    "responses": { "200": { "description": "Matching file paths" } }
+                }
+            },
+            "/find/symbol": {
+                "get": {
+                    "summary": "Find workspace symbols by query",
+                    "parameters": [
+                        { "name": "query", "in": "query", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Matching symbols" } }
+                }
+            },
+            "/find/text": {
+                "get": {
+                    "summary": "Find text matches in files",
+                    "parameters": [
+                        { "name": "pattern", "in": "query", "required": true, "schema": { "type": "string" } },
+                        { "name": "path", "in": "query", "required": false, "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Matching text results" } }
+                }
+            },
+            "/health": { "get": { "summary": "Health check", "responses": { "200": { "description": "Health status" } } } },
+            "/session": { "get": { "summary": "List sessions", "responses": { "200": { "description": "Sessions" } } } }
+        }
+    }))
 }
 
 // --- /log endpoint: accepts a log entry and writes it via tracing ---
@@ -10541,13 +10742,61 @@ mod experimental_and_revert_route_tests {
         assert!(matches!(error, ApiError::SessionNotFound(_)));
     }
 
+    #[test]
+    fn symbol_kind_and_name_extracts_rust_definitions() {
+        assert_eq!(
+            symbol_kind_and_name("pub async fn find_symbols("),
+            Some(("function", "find_symbols".to_string()))
+        );
+        assert_eq!(
+            symbol_kind_and_name("struct SymbolInfo {"),
+            Some(("struct", "SymbolInfo".to_string()))
+        );
+        assert_eq!(
+            symbol_kind_and_name("pub(crate) enum FindFileTypeFilter {"),
+            Some(("enum", "FindFileTypeFilter".to_string()))
+        );
+        assert_eq!(
+            symbol_kind_and_name("const MAX_SCAN_DEPTH: usize = 128;"),
+            Some(("constant", "MAX_SCAN_DEPTH".to_string()))
+        );
+        assert_eq!(symbol_kind_and_name("let x = 1;"), None);
+    }
+
+    #[test]
+    fn collect_symbol_matches_finds_matching_symbols() {
+        let root = std::env::temp_dir().join(format!(
+            "ocr-m6-symbols-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let file = root.join("lib.rs");
+        std::fs::write(
+            &file,
+            "pub struct FooBar {\n}\nfn helper() {}\npub fn foo_baz() {}\n",
+        )
+        .expect("write");
+        let results = collect_symbol_matches(root.clone(), root.clone(), "foo".to_string(), 100)
+            .expect("scan");
+        let names: Vec<String> = results.into_iter().map(|s| s.name).collect();
+        assert!(names.contains(&"FooBar".to_string()));
+        assert!(names.contains(&"foo_baz".to_string()));
+        assert!(!names.contains(&"helper".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
-    async fn find_symbols_returns_501() {
-        let response = find_symbols(QueryParams(FindSymbolsQuery {
-            query: "needle".to_string(),
+    async fn find_symbols_empty_query_returns_empty() {
+        let Json(results) = find_symbols(QueryParams(FindSymbolsQuery {
+            query: "   ".to_string(),
         }))
-        .await;
-        assert_not_implemented(response, "find_symbols").await;
+        .await
+        .expect("empty query should succeed");
+        assert!(results.is_empty());
     }
 
     #[tokio::test]
@@ -10788,8 +11037,23 @@ mod experimental_and_revert_route_tests {
     }
 
     #[tokio::test]
-    async fn get_doc_returns_501() {
-        assert_not_implemented(get_doc().await, "doc").await;
+    async fn get_doc_returns_openapi_json() {
+        let Json(doc) = get_doc().await;
+        assert_eq!(doc.get("openapi").and_then(|v| v.as_str()), Some("3.1.0"));
+        assert_eq!(
+            doc.get("info")
+                .and_then(|v| v.get("title"))
+                .and_then(|v| v.as_str()),
+            Some("OpenCodeRust API")
+        );
+        let paths = doc
+            .get("paths")
+            .and_then(|v| v.as_object())
+            .expect("paths object");
+        assert!(paths.contains_key("/doc"));
+        assert!(paths.contains_key("/find/symbol"));
+        assert!(paths.contains_key("/find/file"));
+        assert!(paths.contains_key("/find/text"));
     }
 
     #[tokio::test]
@@ -10825,7 +11089,7 @@ mod experimental_and_revert_route_tests {
     #[tokio::test]
     async fn not_implemented_message_distinguishes_generic_and_experimental() {
         // 一般ルートは "Experimental endpoint" と誤表示しない。
-        let generic = get_doc().await;
+        let generic = dispose_all().await;
         assert_eq!(generic.status(), StatusCode::NOT_IMPLEMENTED);
         let bytes = axum::body::to_bytes(generic.into_body(), usize::MAX)
             .await
@@ -10835,7 +11099,7 @@ mod experimental_and_revert_route_tests {
             value["error"]["message"]
                 .as_str()
                 .expect("message should be a string"),
-            "Endpoint `doc` is not implemented in the Rust server."
+            "Endpoint `dispose` is not implemented in the Rust server."
         );
         assert_eq!(value["error"]["type"], "not_implemented");
 
