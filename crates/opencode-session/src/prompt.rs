@@ -3894,11 +3894,22 @@ struct ShellInvocation {
     args: Vec<String>,
 }
 
+fn default_shell_program() -> String {
+    if cfg!(windows) {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+    } else {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/bash".to_string())
+    }
+}
+
 fn resolve_shell_invocation(shell_env: Option<&str>, command: &str) -> ShellInvocation {
     let shell = shell_env
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("/bin/bash")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(default_shell_program);
     let shell_name = Path::new(&shell)
         .file_stem()
         .and_then(|name| name.to_str())

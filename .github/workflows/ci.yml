@@ -52,3 +52,28 @@ jobs:
         cargo test --workspace --all-features --all-targets --locked
         cargo clippy --workspace --all-features --all-targets --locked -- -D warnings -D clippy::undocumented_unsafe_blocks
         cargo build --workspace --release --locked
+
+  # Linux ネイティブの既存ゲートは上の再利用ワークフローで厳密に担保する。
+  # ここでは macOS / Windows でのコンパイル・テスト互換性を追加確認し、
+  # OS 固有の回帰（パス区切り・シェル・権限 API・cfg 漏れ）を早期検出する。
+  cross-platform:
+    name: cross-platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b05584b4cfcc9991fca2beca8318932b85a84f8c # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.8.2
+        with:
+          shared-key: cross-platform-${{ matrix.os }}
+      - name: Cargo check (workspace, default features)
+        run: cargo check --workspace --all-targets --locked
+      - name: Cargo test (workspace, default features)
+        run: cargo test --workspace --all-targets --locked
