@@ -10794,4 +10794,62 @@ mod tests {
 
         handle.abort();
     }
+
+    #[test]
+    fn run_session_flags_require_attach_and_invalid_port_is_rejected() {
+        for args in [
+            vec!["opencoderust", "run", "--continue", "hi"],
+            vec!["opencoderust", "run", "--session", "s1", "hi"],
+            vec!["opencoderust", "run", "--fork", "hi"],
+            vec!["opencoderust", "run", "--share", "hi"],
+        ] {
+            let err = Cli::try_parse_from(args)
+                .err()
+                .expect("session flags require --attach");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--attach") || msg.to_lowercase().contains("required"),
+                "{msg}"
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "opencoderust",
+            "run",
+            "--attach",
+            "http://localhost:4096",
+            "--continue",
+            "--session",
+            "s1",
+            "--fork",
+            "--share",
+            "hi",
+        ])
+        .expect("attach-scoped flags should parse when --attach is present");
+        match cli.command {
+            Some(Commands::Run {
+                continue_last,
+                session,
+                fork,
+                share,
+                attach,
+                ..
+            }) => {
+                assert!(continue_last);
+                assert_eq!(session.as_deref(), Some("s1"));
+                assert!(fork);
+                assert!(share);
+                assert_eq!(attach.as_deref(), Some("http://localhost:4096"));
+            }
+            _ => panic!("expected Run variant"),
+        }
+
+        let err = Cli::try_parse_from(["opencoderust", "tui", "--port", "not-a-port"])
+            .err()
+            .expect("invalid port must be rejected");
+        assert!(
+            err.to_string().contains("--port"),
+            "error should mention port: {err}"
+        );
+    }
 }
