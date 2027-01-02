@@ -1259,6 +1259,30 @@ mod tests {
     }
 
     #[test]
+    fn test_estimate_tokens_unicode_and_message_threshold_boundaries() {
+        // Multibyte chars count as chars (not bytes) for the rough token estimate.
+        assert_eq!(CompactionEngine::estimate_tokens("あいうえ"), 1); // 4 chars / 4
+        assert_eq!(CompactionEngine::estimate_tokens("😀😀😀😀"), 1); // 4 chars / 4
+        assert_eq!(CompactionEngine::estimate_tokens("a😀b"), 0); // 3 chars / 4
+
+        let huge = "x".repeat(4000);
+        assert_eq!(CompactionEngine::estimate_tokens(&huge), 1000);
+
+        // Empty history / mixed content + tool outputs.
+        assert_eq!(estimate_message_tokens("", &[]), 0);
+        assert_eq!(
+            estimate_message_tokens("abcd", &[String::from("wxyz"), String::from("😀😀😀😀")]),
+            1 + 1 + 1
+        );
+
+        // Threshold boundaries.
+        assert!(!can_compact_messages(0, 1));
+        assert!(can_compact_messages(0, 0));
+        assert!(can_compact_messages(5, 5));
+        assert!(!can_compact_messages(4, 5));
+    }
+
+    #[test]
     fn test_generate_summary_prompt_contains_template() {
         let prompt = CompactionEngine::generate_summary_prompt();
         assert!(prompt.contains("## Goal"));
