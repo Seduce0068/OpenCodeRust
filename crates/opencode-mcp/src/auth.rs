@@ -643,6 +643,7 @@ pub(crate) mod env_serial {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::error::Error as _;
 
     #[cfg(unix)]
