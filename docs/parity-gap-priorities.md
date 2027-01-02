@@ -106,6 +106,7 @@ parity の達成や数値の突き合わせは主張しない。
   未確認 (needs_approval)。
 - (c) F-23b（調査レポート上の項目）の前提修正として扱い、
   戦略変更は合意後に検討。todo.md への新規起票は行わない。
+  設計たたき台: [ADR-0012](adr/adr-0012-async-codemode-design.md) (Proposed)。
 
 ### G-03 /api prefix
 
@@ -177,6 +178,7 @@ parity の達成や数値の突き合わせは主張しない。
 - (b) 外部 bridge の入手性とランタイム挙動は未確認
   (external_required)。
 - (c) P-07 で外部確認を行い、bridge 取得後に設計判断。
+  設計たたき台: [ADR-0011](adr/adr-0011-native-acp-design.md) (Proposed)。
 
 ### G-12 JS SDK
 

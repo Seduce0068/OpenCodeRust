@@ -35,6 +35,8 @@ This documentation set describes the current **OpenCodeRust** codebase
   – クレート別表は当時のスナップショット、現在値は 49.19%
 - [ADR-0009: API 互換性の方針](adr/adr-0009-api-compatibility.md)
 - [ADR-0010: プラグイン信頼モデル](adr/adr-0010-plugin-trust-model.md)
+- [ADR-0011: ネイティブ ACP (G-11) 設計と段階的移行方針](adr/adr-0011-native-acp-design.md)
+- [ADR-0012: 非同期 Code Mode (G-02) 設計と段階的移行方針](adr/adr-0012-async-codemode-design.md)
 
 ## Analysis
 
