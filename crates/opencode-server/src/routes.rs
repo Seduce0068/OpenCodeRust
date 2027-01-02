@@ -4106,10 +4106,30 @@ pub struct InitSessionRequest {
 }
 
 async fn init_session(
-    Path(_id): Path<String>,
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
     JsonBody(_req): JsonBody<InitSessionRequest>,
-) -> Response {
-    not_implemented("init")
+) -> Result<Json<serde_json::Value>> {
+    let mut sessions = state.sessions.lock().await;
+    let session = sessions
+        .get_mut(&id)
+        .ok_or_else(|| ApiError::SessionNotFound(id.clone()))?;
+
+    let text = "/init".to_string();
+    session.add_user_message(text);
+    let assistant = session.add_assistant_message();
+    assistant.add_text("Command queued: init".to_string());
+    let assistant_id = assistant.id.clone();
+    sessions.publish_command_executed("init", &id, Vec::new(), &assistant_id);
+    drop(sessions);
+    persist_sessions_if_enabled(&state).await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "session_id": id,
+        "command": "init",
+        "message_id": assistant_id,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -10463,13 +10483,51 @@ mod experimental_and_revert_route_tests {
     }
 
     #[tokio::test]
-    async fn init_session_returns_501() {
-        let response = init_session(
-            Path("session-1".to_string()),
+    async fn init_session_queues_init_command_for_existing_session() {
+        let state = Arc::new(ServerState::new());
+        let session_id = {
+            let mut sessions = state.sessions.lock().await;
+            sessions.create("default", ".").id
+        };
+
+        let body = init_session(
+            State(state.clone()),
+            Path(session_id.clone()),
             JsonBody(InitSessionRequest { force: Some(true) }),
         )
-        .await;
-        assert_not_implemented(response, "init").await;
+        .await
+        .expect("init should succeed")
+        .0;
+
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["session_id"], session_id);
+        assert_eq!(body["command"], "init");
+        assert!(body["message_id"].as_str().is_some());
+
+        let sessions = state.sessions.lock().await;
+        let session = sessions.get(&session_id).expect("session exists");
+        assert_eq!(
+            session.messages.len(),
+            2,
+            "init should queue user+assistant messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn init_session_returns_not_found_for_unknown_session() {
+        let state = Arc::new(ServerState::new());
+        let err = init_session(
+            State(state),
+            Path("missing-session".to_string()),
+            JsonBody(InitSessionRequest { force: None }),
+        )
+        .await
+        .expect_err("missing session should error");
+
+        match err {
+            ApiError::SessionNotFound(id) => assert_eq!(id, "missing-session"),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[tokio::test]
