@@ -10023,7 +10023,10 @@ mod tests {
             Some(cwd.clone())
         );
         let cli = Cli::try_parse_from(["opencoderust", "serve"]).expect("parse serve");
-        assert_eq!(startup_config_dir(&cli.command, Some(&cwd)), Some(cwd.clone()));
+        assert_eq!(
+            startup_config_dir(&cli.command, Some(&cwd)),
+            Some(cwd.clone())
+        );
 
         let _ = fs::remove_dir_all(&cwd);
         let _ = fs::remove_dir_all(&project);
