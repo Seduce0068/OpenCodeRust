@@ -7122,12 +7122,40 @@ async fn global_event_stream(
     }))
 }
 
-async fn get_global_config(State(_state): State<Arc<ServerState>>) -> Response {
-    not_implemented("global config")
+async fn get_global_config(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<serde_json::Value>> {
+    let config = state.config.read().await;
+    Ok(Json(config_for_response(&config)))
 }
 
-async fn dispose_all() -> Response {
-    not_implemented("dispose")
+async fn dispose_all(State(state): State<Arc<ServerState>>) -> Result<Json<serde_json::Value>> {
+    // Abort running prompt tasks (best-effort). No secret values are touched or returned.
+    let handles: Vec<tokio::task::AbortHandle> = {
+        let mut tasks = state
+            .running_prompt_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let handles = tasks.values().cloned().collect();
+        tasks.clear();
+        handles
+    };
+    for handle in handles {
+        handle.abort();
+    }
+    state
+        .running_prompt_queue_ids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+
+    // Clear TUI bridge queues so stale pending requests/responses do not survive dispose.
+    state.tui_request_queue.lock().await.clear();
+    state.tui_response_queue.lock().await.clear();
+    state.tui_request_notify.notify_waiters();
+    state.tui_response_notify.notify_waiters();
+
+    Ok(Json(serde_json::json!({ "disposed": true })))
 }
 
 fn experimental_routes() -> Router<Arc<ServerState>> {
@@ -10551,8 +10579,92 @@ mod experimental_and_revert_route_tests {
     }
 
     #[tokio::test]
-    async fn dispose_all_returns_501() {
-        assert_not_implemented(dispose_all().await, "dispose").await;
+    async fn dispose_all_returns_disposed_true() {
+        let state = Arc::new(ServerState::new());
+        let Json(value) = dispose_all(State(state.clone()))
+            .await
+            .expect("dispose should succeed");
+        assert_eq!(value["disposed"], true);
+
+        // Idempotent: second call also succeeds.
+        let Json(value2) = dispose_all(State(state))
+            .await
+            .expect("dispose should be idempotent");
+        assert_eq!(value2["disposed"], true);
+    }
+
+    #[tokio::test]
+    async fn global_config_masks_secrets() {
+        let state = Arc::new(ServerState::new());
+        {
+            let mut config = state.config.write().await;
+            *config = serde_json::from_str(
+                r#"{
+                    "model":"provider/model",
+                    "provider":{
+                        "openai":{
+                            "options":{
+                                "apiKey":"sk-secret-123",
+                                "baseURL":"https://api.openai.com/v1"
+                            }
+                        }
+                    },
+                    "mcp":{
+                        "servers":{
+                            "remote":{
+                                "type":"remote",
+                                "url":"https://mcp.example.test",
+                                "headers":{
+                                    "Authorization":"Bearer topsecret",
+                                    "X-Trace":"ok"
+                                },
+                                "env":{
+                                    "GITHUB_TOKEN":"ghp_secret",
+                                    "PLAIN":"visible"
+                                }
+                            }
+                        }
+                    }
+                }"#,
+            )
+            .expect("test config parses");
+        }
+
+        let Json(value) = get_global_config(State(state))
+            .await
+            .expect("global config should succeed");
+        let text = serde_json::to_string(&value).expect("serialize");
+
+        // Secrets must not leak.
+        for secret in ["sk-secret-123", "topsecret", "ghp_secret"] {
+            assert!(!text.contains(secret), "secret leaked: {secret}");
+        }
+
+        // Masked fields keep shape but hide values.
+        assert_eq!(value["provider"]["openai"]["options"]["apiKey"], "***");
+        assert_eq!(
+            value["provider"]["openai"]["options"]["baseURL"],
+            "https://api.openai.com/v1"
+        );
+        // headers/environment are arbitrary-key credential maps: all values masked.
+        assert_eq!(
+            value["mcp"]["servers"]["remote"]["headers"]["Authorization"],
+            "***"
+        );
+        assert_eq!(
+            value["mcp"]["servers"]["remote"]["headers"]["X-Trace"],
+            "***"
+        );
+        assert_eq!(
+            value["mcp"]["servers"]["remote"]["environment"]["GITHUB_TOKEN"],
+            "***"
+        );
+        assert_eq!(
+            value["mcp"]["servers"]["remote"]["environment"]["PLAIN"],
+            "***"
+        );
+        // Non-secret fields preserved.
+        assert_eq!(value["model"], "provider/model");
     }
 
     #[tokio::test]
@@ -10755,10 +10867,30 @@ mod experimental_and_revert_route_tests {
     // 以下、R2 で追加した固定値ハンドラの 501 化検証。
 
     #[tokio::test]
-    async fn get_global_config_returns_501() {
+    async fn get_global_config_returns_masked_config() {
         let state = Arc::new(ServerState::new());
-        let response = get_global_config(State(state)).await;
-        assert_not_implemented(response, "global config").await;
+        {
+            let mut config = state.config.write().await;
+            *config = serde_json::from_str(
+                r#"{
+                    "provider":{
+                        "anthropic":{"options":{"apiKey":"sk-ant-secret"}}
+                    }
+                }"#,
+            )
+            .expect("test config parses");
+        }
+
+        let Json(value) = get_global_config(State(state))
+            .await
+            .expect("global config should succeed");
+        assert_eq!(value["provider"]["anthropic"]["options"]["apiKey"], "***");
+        assert!(
+            !serde_json::to_string(&value)
+                .expect("serialize")
+                .contains("sk-ant-secret"),
+            "secret must not leak"
+        );
     }
 
     #[tokio::test]
