@@ -5268,8 +5268,10 @@ mod tests {
         assert_eq!(UpdateMode::default(), UpdateMode::Disable);
         assert!(known_config_keys().contains(&"update"));
 
-        let mut base = Config::default();
-        base.update = Some(UpdateMode::Notify);
+        let mut base = Config {
+            update: Some(UpdateMode::Notify),
+            ..Default::default()
+        };
         base.merge(Config {
             update: Some(UpdateMode::Auto),
             ..Default::default()
