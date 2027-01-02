@@ -799,4 +799,54 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
     }
+
+    #[tokio::test]
+    async fn client_error_variants_keep_stable_shape_without_correlation_id() {
+        let cases = vec![
+            (
+                ApiError::SessionNotFound("missing-session".to_owned()),
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                "Session not found: missing-session",
+            ),
+            (
+                ApiError::NotFound("nope".to_owned()),
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "nope",
+            ),
+            (
+                ApiError::BadRequest("bad payload".to_owned()),
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "bad payload",
+            ),
+            (
+                ApiError::InvalidRequest("field x is required".to_owned()),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid request: field x is required",
+            ),
+        ];
+
+        for (error, expected_status, expected_type, expected_message) in cases {
+            let response = error.into_response();
+            assert_eq!(response.status(), expected_status);
+            assert!(
+                response.headers().get(header::WWW_AUTHENTICATE).is_none(),
+                "non-401 should not set WWW-Authenticate"
+            );
+
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["type"], expected_type);
+            assert_eq!(body["error"]["message"], expected_message);
+            assert!(
+                body["error"].get("correlation_id").is_none(),
+                "client errors should not include correlation_id: {body}"
+            );
+        }
+    }
 }
