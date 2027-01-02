@@ -3552,11 +3552,7 @@ fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-pub fn trigger_compaction(session: &mut Session, messages: &[SessionMessage]) -> Option<String> {
-    if !should_compact(messages, 100000) {
-        return None;
-    }
-
+fn build_compaction_summary(session: &Session, messages: &[SessionMessage]) -> Option<String> {
     let text_content: String = messages
         .iter()
         .rev()
@@ -3570,12 +3566,22 @@ pub fn trigger_compaction(session: &mut Session, messages: &[SessionMessage]) ->
         .collect::<Vec<_>>()
         .join("\n");
 
-    let summary = format!(
-        "[Context Compaction Triggered]\nRecent messages summarized:\n{}",
-        truncate_bytes(&text_content, 500)
-    );
+    let summary = if text_content.trim().is_empty() {
+        format!(
+            "[Context Compaction Triggered]\nSession {} summarized with no recent text messages.",
+            session.id
+        )
+    } else {
+        format!(
+            "[Context Compaction Triggered]\nRecent messages summarized:\n{}",
+            truncate_bytes(&text_content, 500)
+        )
+    };
 
-    // Persist the compaction summary as a Compaction part on a new assistant message.
+    Some(summary)
+}
+
+fn apply_compaction_summary(session: &mut Session, summary: String) -> String {
     let mut compaction_msg = SessionMessage::assistant(session.id.clone());
     compaction_msg.parts.push(crate::MessagePart {
         id: format!("prt_{}", uuid::Uuid::new_v4()),
@@ -3591,7 +3597,24 @@ pub fn trigger_compaction(session: &mut Session, messages: &[SessionMessage]) ->
     session.time.compacting = Some(chrono::Utc::now().timestamp_millis());
     session.touch();
 
-    Some(summary)
+    summary
+}
+
+pub fn trigger_compaction(session: &mut Session, messages: &[SessionMessage]) -> Option<String> {
+    if !should_compact(messages, 100000) {
+        return None;
+    }
+
+    let summary = build_compaction_summary(session, messages)?;
+    Some(apply_compaction_summary(session, summary))
+}
+
+/// Force compaction for an explicit summarize/compaction request.
+/// This uses the existing deterministic compaction summary path without the
+/// automatic overflow threshold gate.
+pub fn force_compaction(session: &mut Session, messages: &[SessionMessage]) -> Option<String> {
+    let summary = build_compaction_summary(session, messages)?;
+    Some(apply_compaction_summary(session, summary))
 }
 
 // Additional prompt functions for advanced features

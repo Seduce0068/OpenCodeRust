@@ -65,13 +65,13 @@ pub use message_v2::{
 };
 pub use prompt::{
     create_structured_output_tool, extract_file_references, extract_structured_output,
-    generate_session_title, generate_session_title_llm, insert_reminders, max_steps_for_agent,
-    merge_tool_definitions, resolve_command_template, resolve_prompt_parts, resolve_tools,
-    resolve_tools_with_mcp, resolve_tools_with_mcp_registry, shell_exec, should_compact,
-    structured_output_system_prompt, tool_definitions_from_schemas, trigger_compaction,
-    was_plan_agent, AgentParams, CommandInput, PartInput, PermissionCallback, PromptError,
-    PromptInput, QuestionCallback, ResolvedTool, SessionPrompt, SessionUpdateHook, ShellInput,
-    StructuredOutputConfig, SubtaskExecutor, ToolSchema,
+    force_compaction, generate_session_title, generate_session_title_llm, insert_reminders,
+    max_steps_for_agent, merge_tool_definitions, resolve_command_template, resolve_prompt_parts,
+    resolve_tools, resolve_tools_with_mcp, resolve_tools_with_mcp_registry, shell_exec,
+    should_compact, structured_output_system_prompt, tool_definitions_from_schemas,
+    trigger_compaction, was_plan_agent, AgentParams, CommandInput, PartInput, PermissionCallback,
+    PromptError, PromptInput, QuestionCallback, ResolvedTool, SessionPrompt, SessionUpdateHook,
+    ShellInput, StructuredOutputConfig, SubtaskExecutor, ToolSchema,
 };
 pub use retry::{
     delay, retryable, sleep_with_cancel, ApiErrorInfo, RetryState, SleepCancelled,
