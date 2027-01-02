@@ -621,6 +621,16 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
     for ch in text.chars() {
         let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
         if used + ch_width > budget {
+            while out.chars().last().is_some_and(|tail| tail == '\u{200D}') {
+                out.pop();
+                // Also remove a preceding variation selector or skin-tone modifier
+                // that was part of the incomplete ZWJ sequence.
+                while out.chars().last().is_some_and(|tail| {
+                    matches!(tail, '\u{FE0E}' | '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}')
+                }) {
+                    out.pop();
+                }
+            }
             break;
         }
         out.push(ch);
@@ -714,6 +724,30 @@ mod tests {
             );
             assert!(truncated.ends_with('…'));
         }
+    }
+
+    #[test]
+    fn truncate_to_width_handles_combining_marks_and_zwj_emoji() {
+        let combining = "a\u{0301}bcd"; // a + combining acute + bcd
+        let truncated = truncate_to_width(combining, 3);
+        assert_eq!(truncated, "a\u{0301}b…");
+        assert!(UnicodeWidthStr::width(truncated.as_str()) <= 3);
+
+        // Two ZWJ emoji sequences: whole-string width is 4 (2+2), but per-char
+        // sum is larger; truncation must not leave a dangling ZWJ.
+        let emoji = "👩‍💻👩‍💻";
+        let truncated = truncate_to_width(emoji, 3);
+        assert_eq!(truncated, "👩…");
+        assert!(UnicodeWidthStr::width(truncated.as_str()) <= 3);
+        assert!(
+            !truncated.trim_end_matches('…').ends_with('\u{200D}'),
+            "truncated emoji should not leave dangling ZWJ: {truncated:?}"
+        );
+
+        let cjk_mixed = "漢A字";
+        assert_eq!(truncate_to_width(cjk_mixed, 5), "漢A字");
+        assert_eq!(truncate_to_width(cjk_mixed, 4), "漢A…");
+        assert!(UnicodeWidthStr::width(truncate_to_width(cjk_mixed, 4).as_str()) <= 4);
     }
 
     #[test]
