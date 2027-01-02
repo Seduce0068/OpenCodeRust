@@ -4118,11 +4118,43 @@ pub struct SummarizeSessionRequest {
     pub model_id: Option<String>,
 }
 
+fn validate_session_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || id
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    {
+        return Err(ApiError::BadRequest(format!("Invalid session id: {id}")));
+    }
+    Ok(())
+}
+
 async fn summarize_session(
-    Path(_id): Path<String>,
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
     JsonBody(_req): JsonBody<SummarizeSessionRequest>,
-) -> Response {
-    not_implemented("summarize")
+) -> Result<Json<SessionInfo>> {
+    validate_session_id(&id)?;
+
+    let mut sessions = state.sessions.lock().await;
+    let session = sessions
+        .get_mut(&id)
+        .ok_or_else(|| ApiError::SessionNotFound(id.clone()))?;
+
+    // Explicit summarize request: mark compacting, run existing compaction
+    // processing, then finalize the explicit compaction lifecycle.
+    session.start_compacting();
+    let messages = session.messages.clone();
+    let _ = opencode_session::force_compaction(session, &messages);
+    if session.status == opencode_session::SessionStatus::Compacting {
+        session.finish_compacting();
+    }
+
+    let info = session_to_info(session);
+    drop(sessions);
+    persist_sessions_if_enabled(&state).await;
+    Ok(Json(info))
 }
 
 async fn session_unrevert(
@@ -10473,16 +10505,69 @@ mod experimental_and_revert_route_tests {
     }
 
     #[tokio::test]
-    async fn summarize_session_returns_501() {
-        let response = summarize_session(
-            Path("session-1".to_string()),
+    async fn summarize_session_returns_404_for_missing_session() {
+        let state = Arc::new(ServerState::new());
+        let error = summarize_session(
+            State(state),
+            Path("missing-session".to_string()),
             JsonBody(SummarizeSessionRequest {
                 provider_id: None,
                 model_id: None,
             }),
         )
-        .await;
-        assert_not_implemented(response, "summarize").await;
+        .await
+        .expect_err("missing session must be rejected");
+        assert!(matches!(error, ApiError::SessionNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn summarize_session_rejects_invalid_session_id() {
+        let state = Arc::new(ServerState::new());
+        let error = summarize_session(
+            State(state),
+            Path("bad id".to_string()),
+            JsonBody(SummarizeSessionRequest {
+                provider_id: None,
+                model_id: None,
+            }),
+        )
+        .await
+        .expect_err("invalid session id must be rejected");
+        assert!(matches!(error, ApiError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn summarize_session_compacts_existing_session() {
+        let state = Arc::new(ServerState::new());
+        let session_id = {
+            let mut sessions = state.sessions.lock().await;
+            let session = sessions.create("default", ".".to_string());
+            session.id
+        };
+
+        let response = summarize_session(
+            State(state.clone()),
+            Path(session_id.clone()),
+            JsonBody(SummarizeSessionRequest {
+                provider_id: None,
+                model_id: None,
+            }),
+        )
+        .await
+        .expect("summarize should succeed");
+
+        let info = response.0;
+        assert_eq!(info.id, session_id);
+        assert!(info.time.compacting.is_none());
+
+        let sessions = state.sessions.lock().await;
+        let session = sessions.get(&session_id).expect("session exists");
+        assert!(session.time.compacting.is_none());
+        assert!(session.messages.iter().any(|m| {
+            m.parts
+                .iter()
+                .any(|p| matches!(p.part_type, opencode_session::PartType::Compaction { .. }))
+        }));
     }
 
     #[tokio::test]
