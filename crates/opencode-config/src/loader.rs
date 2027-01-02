@@ -1477,6 +1477,60 @@ fn normalize_existing_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Resolve a local reference path within `base_dir`.
+///
+/// The base directory and the candidate path are canonicalized so symlinks are
+/// resolved before the containment check. This rejects workspace escapes via
+/// symlinks or `..` traversal.
+pub fn resolve_local_reference_path(base_dir: &Path, reference_path: &str) -> Result<PathBuf> {
+    let reference_path = reference_path.trim();
+    anyhow::ensure!(!reference_path.is_empty(), "reference path is empty");
+    anyhow::ensure!(
+        !reference_path.contains('\0'),
+        "reference path contains NUL byte"
+    );
+    let base_dir = fs::canonicalize(base_dir).with_context(|| {
+        format!(
+            "failed to resolve reference base directory: {}",
+            base_dir.display()
+        )
+    })?;
+    let candidate = {
+        let p = Path::new(reference_path);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base_dir.join(p)
+        }
+    };
+    let resolved = fs::canonicalize(&candidate)
+        .with_context(|| format!("failed to resolve reference path: {}", reference_path))?;
+    anyhow::ensure!(
+        resolved.starts_with(&base_dir),
+        "reference path escapes workspace root: {}",
+        reference_path
+    );
+    Ok(resolved)
+}
+
+/// Resolve local `references` entries from config, rejecting symlink escapes.
+pub fn resolve_local_references(
+    config: &crate::schema::Config,
+    base_dir: &Path,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut resolved = Vec::new();
+    let Some(references) = config.references.as_ref() else {
+        return Ok(resolved);
+    };
+    for (name, entry) in references {
+        if let crate::schema::ReferenceEntry::Local(local) = entry {
+            let path = resolve_local_reference_path(base_dir, &local.path)?;
+            resolved.push((name.clone(), path));
+        }
+    }
+    Ok(resolved)
+}
+
 fn detect_worktree_stop(start: &Path) -> PathBuf {
     let mut current = normalize_existing_path(start);
     let mut topmost = current.clone();
@@ -3795,6 +3849,72 @@ mod tests {
         }"#;
         let result = resolve_file_references(input, &temp.path).unwrap();
         assert!(result.contains("{file:secret.txt}"));
+    }
+
+    #[test]
+    fn test_resolve_local_reference_path_rejects_symlink_escape() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, "secret").expect("write");
+        let inside_file = root.join("ok.txt");
+        std::fs::write(&inside_file, "ok").expect("write");
+
+        let resolved =
+            resolve_local_reference_path(&root, "ok.txt").expect("inside path should resolve");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&inside_file).expect("canonical")
+        );
+
+        #[cfg(unix)]
+        {
+            let link = root.join("escape.txt");
+            std::os::unix::fs::symlink(&outside_file, &link).expect("symlink");
+            let err = resolve_local_reference_path(&root, "escape.txt")
+                .expect_err("symlink escape must be rejected");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("escapes workspace root"),
+                "unexpected error: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_local_references_rejects_symlink_escape() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let outside_file = outside.join("notes.md");
+        std::fs::write(&outside_file, "secret").expect("write");
+
+        #[cfg(unix)]
+        {
+            let link = root.join("notes-link");
+            std::os::unix::fs::symlink(&outside_file, &link).expect("symlink");
+            let mut refs = std::collections::HashMap::new();
+            refs.insert(
+                "notes".to_string(),
+                crate::schema::ReferenceEntry::Local(crate::schema::ReferenceLocalConfig {
+                    path: "notes-link".to_string(),
+                    description: None,
+                    hidden: None,
+                }),
+            );
+            let config = crate::schema::Config {
+                references: Some(refs),
+                ..Default::default()
+            };
+            let err = resolve_local_references(&config, &root)
+                .expect_err("symlink escape must be rejected");
+            assert!(err.to_string().contains("escapes workspace root"));
+        }
     }
 
     #[test]

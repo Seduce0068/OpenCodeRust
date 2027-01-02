@@ -254,7 +254,7 @@ fn api_routes() -> Router<Arc<ServerState>> {
         .route("/agent", get(list_agents))
         .route("/skill", get(list_skills))
         .route("/lsp", get(get_lsp_status))
-        .route("/formatter", get(get_formatter_status))
+        .route("/formatter", get(get_formatter_status).post(run_formatter))
         .route("/auth/{id}", put(set_auth).delete(delete_auth))
         .route("/doc", get(get_doc))
         .route("/log", post(write_log))
@@ -8042,11 +8042,129 @@ fn formatter_status_from(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormatterCommand {
+    name: String,
+    argv: Vec<String>,
+}
+
+fn select_formatter_commands(
+    config: Option<&opencode_config::FormatterConfig>,
+    file_path: &std::path::Path,
+) -> Result<Vec<FormatterCommand>> {
+    let ext = file_path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let entries = match config {
+        Some(opencode_config::FormatterConfig::Enabled(entries)) => entries,
+        _ => return Ok(Vec::new()),
+    };
+    let mut selected = Vec::new();
+    for (name, entry) in entries {
+        if entry.disabled == Some(true) {
+            continue;
+        }
+        let matches = entry.extensions.is_empty()
+            || entry
+                .extensions
+                .iter()
+                .any(|e| e.trim_start_matches('.') == ext);
+        if !matches {
+            continue;
+        }
+        if entry.command.is_empty() {
+            continue;
+        }
+        // Security: execute configured argv directly (no shell). The file path is
+        // appended as a separate argument, never interpolated into a shell string.
+        let mut argv = entry.command.clone();
+        argv.push(file_path.to_string_lossy().to_string());
+        selected.push(FormatterCommand {
+            name: name.clone(),
+            argv,
+        });
+    }
+    Ok(selected)
+}
+
+fn resolve_path_within_root(path: &std::path::Path, root: &std::path::Path) -> Result<PathBuf> {
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| ApiError::BadRequest(format!("Failed to resolve project root: {}", e)))?;
+    let canonical_path = path
+        .canonicalize()
+        .map_err(|e| ApiError::BadRequest(format!("Failed to resolve path: {}", e)))?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(ApiError::BadRequest(
+            "Access outside project root is not allowed".to_string(),
+        ));
+    }
+    Ok(canonical_path)
+}
+
+async fn run_formatters_for_path(
+    config: Option<&opencode_config::FormatterConfig>,
+    file_path: &std::path::Path,
+    root: &std::path::Path,
+) -> Result<Vec<String>> {
+    let canonical = resolve_path_within_root(file_path, root)?;
+    let commands = select_formatter_commands(config, &canonical)?;
+    let mut ran = Vec::new();
+    for cmd in commands {
+        let program = cmd
+            .argv
+            .first()
+            .ok_or_else(|| ApiError::BadRequest("formatter command is empty".to_string()))?;
+        let args = &cmd.argv[1..];
+        let status = tokio::process::Command::new(program)
+            .args(args)
+            .current_dir(root)
+            .status()
+            .await
+            .map_err(|e| {
+                ApiError::InternalError(format!("Failed to run formatter '{}': {}", cmd.name, e))
+            })?;
+        if !status.success() {
+            return Err(ApiError::InternalError(format!(
+                "Formatter '{}' failed with status {}",
+                cmd.name, status
+            )));
+        }
+        ran.push(cmd.name);
+    }
+    Ok(ran)
+}
+
 async fn get_formatter_status(
     State(state): State<Arc<ServerState>>,
 ) -> Json<Vec<FormatterStatusInfo>> {
     let config = state.config.read().await;
     Json(formatter_status_from(config.formatter.as_ref()))
+}
+
+#[derive(Debug, Deserialize)]
+struct RunFormatterRequest {
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RunFormatterResponse {
+    ok: bool,
+    ran: Vec<String>,
+}
+
+async fn run_formatter(
+    State(state): State<Arc<ServerState>>,
+    JsonBody(req): JsonBody<RunFormatterRequest>,
+) -> Result<Json<RunFormatterResponse>> {
+    let root = project_root()?;
+    let requested = std::path::PathBuf::from(&req.path);
+    let target = if requested.is_absolute() {
+        requested
+    } else {
+        root.join(&requested)
+    };
+    let config = state.config.read().await.clone();
+    let ran = run_formatters_for_path(config.formatter.as_ref(), &target, &root).await?;
+    Ok(Json(RunFormatterResponse { ok: true, ran }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -10654,6 +10772,117 @@ mod experimental_and_revert_route_tests {
             config.formatter = Some(opencode_config::FormatterConfig::Disabled(false));
         }
         assert!(get_formatter_status(State(state)).await.0.is_empty());
+    }
+
+    #[test]
+    fn select_formatter_commands_keeps_path_as_separate_argv() {
+        let mut entries = HashMap::new();
+        entries.insert(
+            "echo".to_string(),
+            opencode_config::FormatterEntry {
+                disabled: Some(false),
+                command: vec!["/usr/bin/printf".to_string(), "%s".to_string()],
+                environment: None,
+                extensions: vec!["rs".to_string()],
+            },
+        );
+        let config = Some(opencode_config::FormatterConfig::Enabled(entries));
+        let path = std::path::PathBuf::from("/tmp/a;touch injected.rs");
+        let cmds = select_formatter_commands(config.as_ref(), &path).expect("select");
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].name, "echo");
+        assert_eq!(cmds[0].argv[0], "/usr/bin/printf");
+        assert_eq!(cmds[0].argv[1], "%s");
+        // The path is passed as its own argv element (no shell interpolation).
+        assert_eq!(cmds[0].argv[2], "/tmp/a;touch injected.rs");
+    }
+
+    #[tokio::test]
+    async fn run_formatters_for_path_rejects_symlink_escape() {
+        let base = std::env::temp_dir().join(format!(
+            "ocr-m7-fmt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let outside_file = outside.join("secret.rs");
+        std::fs::write(&outside_file, "fn main() {}\n").expect("write");
+        let link = root.join("escape.rs");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_file, &link).expect("symlink");
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            "noop".to_string(),
+            opencode_config::FormatterEntry {
+                disabled: Some(false),
+                command: vec!["/usr/bin/true".to_string()],
+                environment: None,
+                extensions: vec!["rs".to_string()],
+            },
+        );
+        let config = Some(opencode_config::FormatterConfig::Enabled(entries));
+        let err = run_formatters_for_path(config.as_ref(), &link, &root)
+            .await
+            .expect_err("symlink escape must be rejected");
+        match err {
+            ApiError::BadRequest(msg) => assert!(msg.contains("outside project root")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn run_formatters_for_path_passes_metachar_filename_as_argv() {
+        let base = std::env::temp_dir().join(format!(
+            "ocr-m7-fmt-argv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).expect("root");
+        // Filename contains shell metacharacters; execution must not interpret them.
+        let target = root.join("a;touch injected.rs");
+        std::fs::write(&target, "fn main() {}\n").expect("write target");
+        let log = root.join("args.txt");
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            "logger".to_string(),
+            opencode_config::FormatterEntry {
+                disabled: Some(false),
+                command: vec![
+                    "python3".to_string(),
+                    "-c".to_string(),
+                    "import sys; open(sys.argv[1],'w').write(sys.argv[2])".to_string(),
+                    log.to_string_lossy().to_string(),
+                ],
+                environment: None,
+                extensions: vec!["rs".to_string()],
+            },
+        );
+        let config = Some(opencode_config::FormatterConfig::Enabled(entries));
+        let ran = run_formatters_for_path(config.as_ref(), &target, &root)
+            .await
+            .expect("formatter should run");
+        assert_eq!(ran, vec!["logger".to_string()]);
+
+        let recorded = std::fs::read_to_string(&log).expect("log");
+        assert!(recorded.ends_with("a;touch injected.rs"));
+        assert!(!root.join("injected.rs").exists());
+        assert!(!root.join("injected").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
