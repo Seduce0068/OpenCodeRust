@@ -163,7 +163,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerConfig>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "commands", skip_serializing_if = "Option::is_none")]
     pub command: Option<HashMap<String, CommandConfig>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,6 +179,7 @@ pub struct Config {
     // An explicit `plugin: []` is a clear directive, not "nothing to write":
     // omitting it would let a later load resurrect plugins from other layers.
     #[serde(
+        alias = "plugins",
         default,
         skip_serializing_if = "ExplicitStringList::should_skip_serializing"
     )]
@@ -343,10 +344,12 @@ pub(crate) fn known_config_keys() -> &'static [&'static str] {
         "tui",
         "server",
         "command",
+        "commands",
         "skills",
         "watcher",
         "worktree",
         "plugin",
+        "plugins",
         "snapshots",
         "snapshot",
         "share",
@@ -802,7 +805,7 @@ pub(crate) fn nested_root_child(key: &str) -> Option<NestedValueSchema> {
         "permission" => NestedValueSchema::UserMapOpaque,
         "permissions" => NestedValueSchema::ListOfStruct("permission_entry"),
         "policies" => NestedValueSchema::ListOfStruct("policy"),
-        "command" => NestedValueSchema::UserMapStruct("command"),
+        "command" | "commands" => NestedValueSchema::UserMapStruct("command"),
         "formatter" => NestedValueSchema::UserMapStruct("formatter"),
         "lsp" => NestedValueSchema::UserMapStruct("lsp"),
         "tui" => NestedValueSchema::Struct("tui"),
@@ -4618,24 +4621,28 @@ mod tests {
         );
     }
 
-    /// Runtime proof for P-06: `timezone` is parsed; upstream-only keys are
-    /// silently discarded (no `deny_unknown_fields`) and still parse fine.
+    /// Runtime proof for P-06: `timezone` is parsed; `commands`/`plugins`
+    /// aliases and `command.subtask` are accepted by the schema.
     #[test]
-    fn parses_timezone_and_discards_unmapped_upstream_keys() {
+    fn parses_timezone_and_accepts_commands_plugins_schema() {
         let config: Config = serde_json::from_str(
             r#"{
                 "timezone": "America/Los_Angeles",
                 "policies": [{"action": "tool.use", "resource": "shell:git *", "effect": "deny"}],
                 "worktree": {"directory": "../worktrees"},
                 "update": "notify",
-                "commands": {"hello": {"template": "echo hi"}},
-                "plugins": ["some-plugin"]
+                "commands": {"hello": {"template": "echo hi", "subtask": true}},
+                "plugins": ["some-plugin@1.2.3"]
             }"#,
         )
         .unwrap();
         assert_eq!(config.timezone.as_deref(), Some("America/Los_Angeles"));
-        assert!(config.command.is_none());
-        assert!(config.plugin.is_empty());
+        let command = config.command.as_ref().expect("commands alias accepted");
+        let hello = command.get("hello").expect("hello command");
+        assert_eq!(hello.template.as_deref(), Some("echo hi"));
+        assert_eq!(hello.subtask, Some(true));
+        assert_eq!(config.plugin.as_slice(), ["some-plugin@1.2.3".to_string()]);
+        assert!(config.plugin.is_explicit());
         assert!(config.autoupdate.is_none());
         assert_eq!(config.update, Some(UpdateMode::Notify));
         assert_eq!(
@@ -4662,7 +4669,7 @@ mod tests {
         assert!(known.contains(&"policies"));
         assert!(known.contains(&"update"));
         for key in ["commands", "plugins"] {
-            assert!(!known.contains(&key), "{key} must stay unmapped");
+            assert!(known.contains(&key), "{key} must be accepted");
         }
     }
 

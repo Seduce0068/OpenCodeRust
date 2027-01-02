@@ -3815,9 +3815,10 @@ async fn load_plugin_auth_store(config: &opencode_config::Config) -> HashMap<Str
     }
 
     if !config.plugin.is_empty() {
-        if let Err(error) = loader.load_all(&config.plugin, &context).await {
-            tracing::warn!(%error, "failed to load configured plugins in CLI");
-        }
+        tracing::warn!(
+            plugin_count = config.plugin.len(),
+            "configured plugins were ignored: plugin execution and automatic npm install are not supported"
+        );
     }
 
     let mut auth_store = HashMap::new();

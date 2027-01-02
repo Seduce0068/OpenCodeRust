@@ -50,6 +50,9 @@ pub enum PluginLoaderError {
     #[error("npm install failed: {0}")]
     NpmInstall(String),
 
+    #[error("automatic plugin install is disabled: external npm execution is not supported")]
+    ExternalInstallDisabled,
+
     #[error("invalid npm plugin spec `{0}`: expected a lowercase npm name with an explicit fixed version (e.g. @scope/pkg@1.2.3)")]
     InvalidNpmSpec(String),
 
@@ -404,6 +407,7 @@ impl PluginLoader {
     /// local paths or registry URLs, so it is neither retained nor logged; only
     /// the exit status decides success, and only a fixed message is used on
     /// failure (see `NpmInstall`).
+    #[cfg(test)]
     async fn run_install_command(
         command: &str,
         args: &[String],
@@ -420,51 +424,14 @@ impl PluginLoader {
     }
 
     /// Install npm packages into the shared cache directory.
+    ///
+    /// External plugin installation is intentionally disabled: this runtime must
+    /// not execute package managers or download/install plugin code automatically.
     async fn install_npm_packages(&self, specs: &[&str]) -> Result<(), PluginLoaderError> {
-        let npm_dir = self.npm_dir();
-        std::fs::create_dir_all(&npm_dir)?;
-
-        // Write/update package.json
-        let pkg_json = npm_dir.join("package.json");
-
-        // Reuse cached deps only after re-validating every entry. The cache is
-        // writable between runs, so a poisoned package.json must not smuggle
-        // dist-tags, ranges, `file:` specs or malformed names into this install.
-        let mut deps = read_validated_deps(&pkg_json);
-
-        // Add new packages
-        for spec in specs {
-            let (name, version) = parse_npm_spec(spec)?;
-            deps.insert(
-                name.to_string(),
-                serde_json::Value::String(version.to_string()),
-            );
+        if specs.is_empty() {
+            return Ok(());
         }
-
-        let pkg = serde_json::json!({
-            "name": "opencode-plugins",
-            "private": true,
-            "dependencies": deps,
-        });
-        // package.json も共有キャッシュ上の書き込み対象なので、スクリプトと同じ
-        // symlink 拒否・create_new・0600・atomic rename の経路に統一する。
-        let pkg_bytes = serde_json::to_string_pretty(&pkg).unwrap();
-        write_script_atomic(&pkg_json, pkg_bytes.as_bytes())?;
-
-        // Run install
-        let install_cmd = self.runtime.install_command();
-        let install_args = self.runtime.install_args();
-
-        let status = Self::run_install_command(install_cmd, &install_args, &npm_dir).await?;
-
-        if !status.success() {
-            return Err(PluginLoaderError::NpmInstall(format!(
-                "{} install exited with {}",
-                install_cmd, status
-            )));
-        }
-
-        Ok(())
+        Err(PluginLoaderError::ExternalInstallDisabled)
     }
 
     fn npm_dir(&self) -> PathBuf {
@@ -637,6 +604,7 @@ fn write_temp_then_replace(
 /// startup instead of handing arbitrary TypeScript to a `--allow-all` runtime.
 /// No file content is logged — only the cache path is reported on failure.
 const MAX_PLUGIN_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(test)]
 const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
 
 fn read_bytes_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
@@ -798,6 +766,7 @@ fn parse_npm_spec(spec: &str) -> Result<(&str, &str), PluginLoaderError> {
 /// return exactly the original pair. This reuses the npm-name and fixed-version
 /// checks instead of duplicating them, and prevents tampered names from parsing
 /// into a different (but valid) dependency.
+#[cfg(test)]
 fn is_valid_cached_dependency(name: &str, version: &str) -> bool {
     let spec = format!("{name}@{version}");
     match parse_npm_spec(&spec) {
@@ -814,6 +783,7 @@ fn is_valid_cached_dependency(name: &str, version: &str) -> bool {
 /// entries are skipped rather than fatal: one poisoned record cannot brick
 /// startup, and it is never written back to `package.json` or handed to the
 /// installer.
+#[cfg(test)]
 fn read_validated_deps(pkg_json: &Path) -> Map<String, Value> {
     let mut deps = Map::new();
     if !pkg_json.exists() {
@@ -1184,6 +1154,53 @@ mod tests {
                 "不正 spec は拒否されるべき: {spec}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn install_npm_packages_rejects_external_install() {
+        // No runtime execution is needed: the guard must reject before any
+        // package-manager command is spawned or any cache file is written.
+        let loader = PluginLoader {
+            clients: RwLock::new(Vec::new()),
+            auth_bridges: RwLock::new(HashMap::new()),
+            hook_system: Arc::new(PluginSystem::new()),
+            runtime: JsRuntime::Node,
+            host_script_path: PathBuf::from("/tmp/nonexistent-host.ts"),
+            trusted_scripts: StdRwLock::new(Vec::new()),
+        };
+
+        let err = loader
+            .install_npm_packages(&["some-plugin@1.0.0"])
+            .await
+            .expect_err("npm install must be rejected");
+        assert!(matches!(err, PluginLoaderError::ExternalInstallDisabled));
+        assert_eq!(
+            err.to_string(),
+            "automatic plugin install is disabled: external npm execution is not supported"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_all_rejects_npm_specs_without_external_install() {
+        let loader = PluginLoader {
+            clients: RwLock::new(Vec::new()),
+            auth_bridges: RwLock::new(HashMap::new()),
+            hook_system: Arc::new(PluginSystem::new()),
+            runtime: JsRuntime::Node,
+            host_script_path: PathBuf::from("/tmp/nonexistent-host.ts"),
+            trusted_scripts: StdRwLock::new(Vec::new()),
+        };
+        let context = PluginContext {
+            worktree: "/tmp/project".to_string(),
+            directory: "/tmp/project".to_string(),
+            server_url: "http://127.0.0.1:4096".to_string(),
+        };
+
+        let err = loader
+            .load_all(&["acme-plugin@1.2.3".to_string()], &context)
+            .await
+            .expect_err("npm plugin spec must not be installed");
+        assert!(matches!(err, PluginLoaderError::ExternalInstallDisabled));
     }
 
     #[cfg(unix)]
