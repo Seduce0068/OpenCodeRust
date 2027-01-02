@@ -35,6 +35,7 @@ pub struct PermissionsFailure {
 }
 
 impl PermissionsFailure {
+    #[cfg(unix)]
     fn new(file_name: &str, kind: std::io::ErrorKind) -> Self {
         Self {
             file_name: file_name.to_owned(),
