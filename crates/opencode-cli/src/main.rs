@@ -5587,8 +5587,12 @@ async fn handle_agent_command(action: AgentCommands) -> anyhow::Result<()> {
 fn resolve_document_input_to_path(input: &str) -> anyhow::Result<PathBuf> {
     if input.starts_with("file://") {
         // 入力 URI（ホスト・パス・クエリ・トークン等）をエラー文言へ埋め込まない。
-        // パース失敗・パス変換失敗のどちらでも固定文言を返す。
+        // パース失敗・非ローカルホスト・パス変換失敗のどれでも固定文言を返す。
         let url = url::Url::parse(input).map_err(|_| anyhow::anyhow!("Invalid file URI"))?;
+        match url.host_str() {
+            None | Some("") | Some("localhost") => {}
+            _ => return Err(anyhow::anyhow!("Invalid file URI")),
+        }
         return url
             .to_file_path()
             .map_err(|_| anyhow::anyhow!("Invalid file URI"));
@@ -8070,12 +8074,11 @@ mod tests {
     /// 有効な file:// URI は従来どおりパスへ変換されることを検証する。
     #[test]
     fn resolve_document_input_valid_file_uri_still_maps_to_path() {
-        let input = "file:///tmp/opencode-cli-file-uri-test.txt";
-        let path = resolve_document_input_to_path(input).expect("valid file URI must resolve");
-        let expected = url::Url::parse(input)
-            .expect("test input must parse")
-            .to_file_path()
-            .expect("test input must map to a path");
+        let expected = std::env::temp_dir().join("opencode-cli-file-uri-test.txt");
+        let input = url::Url::from_file_path(&expected)
+            .expect("temp path must map to file URI")
+            .to_string();
+        let path = resolve_document_input_to_path(&input).expect("valid file URI must resolve");
         assert_eq!(path, expected);
         assert!(path.ends_with("opencode-cli-file-uri-test.txt"));
     }
@@ -8087,7 +8090,10 @@ mod tests {
     fn document_read_error_does_not_leak_resolved_path_or_os_error() {
         let secret = "LEAKME_DOC_TOKEN";
         let file_name = format!("opencode-cli-{}-missing-file.rs", secret);
-        let input = format!("file:///tmp/{}", file_name);
+        let missing = std::env::temp_dir().join(file_name.clone());
+        let input = url::Url::from_file_path(&missing)
+            .expect("temp path must map to file URI")
+            .to_string();
         let path = resolve_document_input_to_path(&input).expect("valid file URI must resolve");
         // 前提確認: 解決後パス側に秘密情報相当の文字列が残っていること。
         assert!(path.to_string_lossy().contains(secret));
@@ -9984,18 +9990,31 @@ mod tests {
 
     #[test]
     fn startup_config_dir_prefers_tui_project_over_cwd() {
-        let cwd = PathBuf::from("/tmp/cfg207-cwd-dir");
-        let project = PathBuf::from("/tmp/cfg207-project-dir");
+        let cwd = std::env::temp_dir().join("cfg207-cwd-dir");
+        let project = std::env::temp_dir().join("cfg207-project-dir");
+        let _ = fs::create_dir_all(&cwd);
+        let _ = fs::create_dir_all(&project);
 
         // --project 指定時は project パスが選ばれる。
-        let cli = Cli::try_parse_from(["opencoderust", "tui", "/tmp/cfg207-project-dir"])
-            .expect("parse tui with project");
+        let cli = Cli::try_parse_from([
+            "opencoderust",
+            "tui",
+            project.to_str().expect("utf8 project path"),
+        ])
+        .expect("parse tui with project");
         assert_eq!(
-            startup_config_dir(&cli.command, Some(&cwd)),
-            Some(project.clone())
+            startup_config_dir(&cli.command, Some(&cwd))
+                .as_ref()
+                .and_then(|p| p.canonicalize().ok()),
+            Some(project.canonicalize().unwrap_or(project.clone()))
         );
         // cwd が取得できない場合でも project は解決できる。
-        assert_eq!(startup_config_dir(&cli.command, None), Some(project));
+        assert_eq!(
+            startup_config_dir(&cli.command, None)
+                .as_ref()
+                .and_then(|p| p.canonicalize().ok()),
+            Some(project.canonicalize().unwrap_or(project.clone()))
+        );
 
         // project 未指定・他コマンドは従来どおり cwd を使う。
         let cli = Cli::try_parse_from(["opencoderust", "tui"]).expect("parse tui without project");
@@ -10004,7 +10023,10 @@ mod tests {
             Some(cwd.clone())
         );
         let cli = Cli::try_parse_from(["opencoderust", "serve"]).expect("parse serve");
-        assert_eq!(startup_config_dir(&cli.command, Some(&cwd)), Some(cwd));
+        assert_eq!(startup_config_dir(&cli.command, Some(&cwd)), Some(cwd.clone()));
+
+        let _ = fs::remove_dir_all(&cwd);
+        let _ = fs::remove_dir_all(&project);
     }
 
     #[test]
