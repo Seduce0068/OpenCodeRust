@@ -1673,8 +1673,14 @@ fn load_plugins_from_dir(dir: &Path) -> Vec<String> {
                 .collect();
             paths.sort();
             for path in paths {
-                // Convert to file:// URL like TS does
-                plugins.push(format!("file://{}", path.display()));
+                // Convert to file:// URL like TS does (OS-independent separators).
+                let path_str = path.to_string_lossy().replace('\\', "/");
+                let url = if path_str.starts_with('/') {
+                    format!("file://{path_str}")
+                } else {
+                    format!("file:///{path_str}")
+                };
+                plugins.push(url);
             }
         }
     }
@@ -2189,30 +2195,31 @@ fn collect_block_text(lines: &[&str], start: usize, parent_indent: usize) -> (St
 
 /// Derive a name from a file path relative to the base directory.
 fn derive_name_from_path(path: &Path, base_dir: &Path, strip_prefixes: &[&str]) -> String {
-    let rel = path
-        .strip_prefix(base_dir)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .to_string();
+    let rel_path = path.strip_prefix(base_dir).unwrap_or(path);
+    let mut components: Vec<String> = rel_path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
 
-    // Strip known directory prefixes
-    let mut name = rel.as_str();
-    for prefix in strip_prefixes {
-        let with_sep = format!("{}/", prefix);
-        if let Some(stripped) = name.strip_prefix(&with_sep) {
-            name = stripped;
-            break;
-        }
-        // Also try .opencode/ prefix
-        let with_opencode = format!(".opencode/{}/", prefix);
-        if let Some(stripped) = name.strip_prefix(&with_opencode) {
-            name = stripped;
-            break;
+    // Strip .opencode prefix if present
+    if components.first().map(|s| s.as_str()) == Some(".opencode") {
+        components.remove(0);
+    }
+    // Strip known directory prefix
+    if let Some(first) = components.first() {
+        if strip_prefixes.iter().any(|p| p == first) {
+            components.remove(0);
         }
     }
 
-    // Remove .md extension
-    name.strip_suffix(".md").unwrap_or(name).to_string()
+    let mut name = components.join("/");
+    if let Some(stripped) = name.strip_suffix(".md") {
+        name = stripped.to_string();
+    }
+    name
 }
 
 /// Merge one AgentConfig into another (simple field-level merge).
@@ -6027,7 +6034,9 @@ theme = "dark"
             paths
                 .iter()
                 .map(|p| {
-                    p.rsplit('/')
+                    let normalized = p.replace('\\', "/");
+                    normalized
+                        .rsplit('/')
                         .take(2)
                         .collect::<Vec<_>>()
                         .into_iter()

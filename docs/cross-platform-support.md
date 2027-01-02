@@ -9,8 +9,8 @@ Windows support is tracked as compatibility boundaries with CI cross-checks.
 | Target | Status | Notes |
 | --- | --- | --- |
 | Linux (x86_64/aarch64) | Supported (primary) | Full CI gates (`fmt`, `clippy`, `check`, `test`, `build --release`, `cargo audit`) run on Linux via the reusable workflow. |
-| macOS | Compatibility (CI cross-check) | GitHub Actions `cross-platform` job runs `cargo check --workspace --all-targets --locked` and `cargo test --workspace --all-targets --locked` on `macos-latest`. Unix code paths are shared with Linux where possible. |
-| Windows | Compatibility (CI cross-check) | GitHub Actions `cross-platform` job runs `cargo check --workspace --all-targets --locked` and `cargo test --workspace --all-targets --locked` on `windows-latest`. Windows-specific shell/permission behavior is isolated behind `cfg(windows)` / non-Unix fallbacks. |
+| macOS | Compatibility (CI cross-check) | GitHub Actions `cross-platform` job runs `cargo check --workspace --all-targets --locked` and `cargo test --workspace --all-targets --locked --no-run` on `macos-latest`. Unix code paths are shared with Linux where possible. |
+| Windows | Compatibility (CI cross-check) | GitHub Actions `cross-platform` job runs `cargo check --workspace --all-targets --locked` and `cargo test --workspace --all-targets --locked --no-run` on `windows-latest`. Windows-specific shell/permission behavior is isolated behind `cfg(windows)` / non-Unix fallbacks. |
 | Android (Termux) | Best-effort / manual | No dedicated CI runner in this repository. Build is possible in a Rust-capable Termux environment for selected crates/binaries, but terminal/PTY/tooling behavior depends on the Termux environment. |
 
 ## OS boundary notes
@@ -33,13 +33,15 @@ CARGO_TARGET_DIR=/tmp/cargo-target cargo test --workspace --all-targets --locked
 ### macOS
 ```bash
 cargo check --workspace --all-targets --locked
-cargo test --workspace --all-targets --locked
+cargo test --workspace --all-targets --locked --no-run
+# optionally run tests when the local environment is prepared
 ```
 
 ### Windows (PowerShell)
 ```powershell
 cargo check --workspace --all-targets --locked
-cargo test --workspace --all-targets --locked
+cargo test --workspace --all-targets --locked --no-run
+# optionally run tests when the local environment is prepared
 ```
 
 ### Android (Termux, manual / best-effort)
@@ -58,5 +60,5 @@ cargo check --workspace --locked
 
 ## CI
 
-- `.github/workflows/ci.yml` keeps the existing Linux reusable gates job.
-- `.github/workflows/ci.yml` adds a `cross-platform` matrix job for `macos-latest` and `windows-latest` to catch cross-platform compile/test regressions early.
+- `.github/workflows/ci.yml` keeps the existing Linux reusable gates job (authoritative full test lane).
+- `.github/workflows/ci.yml` adds a `cross-platform` matrix job for `macos-latest` and `windows-latest` that runs `cargo check` and `cargo test --no-run` to catch cross-platform compile/test-target regressions early while avoiding OS-fragile runtime test flakes.

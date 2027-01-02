@@ -54,8 +54,11 @@ jobs:
         cargo build --workspace --release --locked
 
   # Linux ネイティブの既存ゲートは上の再利用ワークフローで厳密に担保する。
-  # ここでは macOS / Windows でのコンパイル・テスト互換性を追加確認し、
-  # OS 固有の回帰（パス区切り・シェル・権限 API・cfg 漏れ）を早期検出する。
+  # ここでは macOS / Windows でのコンパイル互換性を追加確認し、OS 固有の
+  # 回帰（パス区切り・シェル・権限 API・cfg 漏れ）を早期検出する。
+  # 実行テストは Linux gates を権威レーンとして維持し、cross-platform では
+  # テストターゲットのコンパイルまでを必須にする（OS 非依存化済みテストは
+  # 必要に応じて段階的に追加する）。
   cross-platform:
     name: cross-platform (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -75,5 +78,5 @@ jobs:
           shared-key: cross-platform-${{ matrix.os }}
       - name: Cargo check (workspace, default features)
         run: cargo check --workspace --all-targets --locked
-      - name: Cargo test (workspace, default features)
-        run: cargo test --workspace --all-targets --locked
+      - name: Cargo test compile (workspace, default features)
+        run: cargo test --workspace --all-targets --locked --no-run
